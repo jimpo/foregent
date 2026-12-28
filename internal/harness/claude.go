@@ -75,6 +75,7 @@ type claudeHandle struct {
 	mu              sync.Mutex
 	stopped         bool
 	sawResult       bool
+	turnActive      bool
 	bgNonBashActive bool
 	sessionID       string
 	finalText       string
@@ -138,7 +139,7 @@ func (h *claudeHandle) Wait() (RunResult, error) {
 	if readErr != nil {
 		return res, readErr
 	}
-	if (errors.Is(cmdErr, exec.ErrWaitDelay) || h.proc.wasGraceKilled()) && h.sawResult && h.lastErr == "" {
+	if (errors.Is(cmdErr, exec.ErrWaitDelay) || h.proc.wasGraceKilled()) && h.sawResult && !h.turnActive && h.lastErr == "" {
 		cmdErr = nil
 	}
 	if cmdErr != nil {
@@ -205,6 +206,9 @@ func (h *claudeHandle) handleLine(line []byte) {
 		switch ev.Subtype {
 		case "init":
 			// A new turn started (e.g. queued steer or subagent continuation): cancel any exit grace timer.
+			h.mu.Lock()
+			h.turnActive = true
+			h.mu.Unlock()
 			h.proc.cancelExitGrace()
 		case "background_tasks_changed":
 			hasNonBash := false
@@ -216,21 +220,25 @@ func (h *claudeHandle) handleLine(line []byte) {
 			}
 			h.mu.Lock()
 			h.bgNonBashActive = hasNonBash
-			sawResult := h.sawResult
+			shouldArm := !hasNonBash && h.sawResult && !h.turnActive
 			h.mu.Unlock()
 			if hasNonBash {
 				h.proc.cancelExitGrace()
-			} else if sawResult {
+			} else if shouldArm {
 				h.proc.scheduleExitGrace()
 			}
 		}
 	case "assistant":
-		// Any new assistant activity after an earlier result means Claude is still running a turn.
+		isSubagent := ev.ParentToolUseID != nil && *ev.ParentToolUseID != ""
+		if !isSubagent {
+			h.mu.Lock()
+			h.turnActive = true
+			h.mu.Unlock()
+		}
 		h.proc.cancelExitGrace()
 		if ev.Message == nil || h.emit == nil {
 			return
 		}
-		isSubagent := ev.ParentToolUseID != nil && *ev.ParentToolUseID != ""
 		for _, blk := range ev.Message.Content {
 			switch blk.Type {
 			case "thinking":
@@ -256,6 +264,12 @@ func (h *claudeHandle) handleLine(line []byte) {
 			}
 		}
 	case "user":
+		isSubagent := ev.ParentToolUseID != nil && *ev.ParentToolUseID != ""
+		if !isSubagent {
+			h.mu.Lock()
+			h.turnActive = true
+			h.mu.Unlock()
+		}
 		h.proc.cancelExitGrace()
 		if ev.Message == nil || h.emit == nil {
 			return
@@ -286,6 +300,7 @@ func (h *claudeHandle) handleLine(line []byte) {
 		// any subsequent init/assistant/user event cancels the timer until the next result.
 		h.mu.Lock()
 		h.sawResult = true
+		h.turnActive = false
 		if ev.Result != "" {
 			h.finalText = ev.Result
 		}

@@ -375,3 +375,42 @@ done
 		t.Fatalf("Wait: %v", err)
 	}
 }
+
+func TestClaudeBackgroundTaskEndingDuringTurn2DoesNotKillTurn2(t *testing.T) {
+	tmp := t.TempDir()
+	script := filepath.Join(tmp, "fake-claude-bg-turn2")
+	// 1. Result 1 arrives -> sawResult=true, turnActive=false.
+	// 2. Turn 2 starts (init + assistant tool_use) -> turnActive=true, timer canceled.
+	// 3. background_tasks_changed arrives with empty tasks during Turn 2 -> MUST NOT arm timer!
+	// 4. Turn 2 sleeps longer than exitGrace (350ms > 150ms), emits Result 2, exits cleanly.
+	code := `#!/bin/sh
+echo '{"type":"system","subtype":"init","session_id":"c-bg"}'
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"c-bg","result":"FIRST"}'
+sleep 0.03
+echo '{"type":"system","subtype":"init","session_id":"c-bg"}'
+echo '{"type":"assistant","session_id":"c-bg","message":{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"sleep"}}]}}'
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+sleep 0.35
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"c-bg","result":"SECOND"}'
+`
+	if err := os.WriteFile(script, []byte(code), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := NewClaude(script).Start(context.Background(), RunRequest{WorkDir: tmp, Prompt: "go"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := h.(*claudeHandle)
+	ch.proc.mu.Lock()
+	ch.proc.exitGrace = 150 * time.Millisecond
+	ch.proc.mu.Unlock()
+
+	res, err := h.Wait()
+	if err != nil {
+		t.Fatalf("Turn 2 failed: %v", err)
+	}
+	if res.FinalText != "SECOND" {
+		t.Fatalf("FinalText = %q, want SECOND", res.FinalText)
+	}
+}
