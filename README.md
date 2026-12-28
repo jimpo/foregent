@@ -65,6 +65,10 @@ go test -tags=contract -v ./internal/harness ./internal/linear ./internal/github
 
 ## Deployment
 
-- **Container image:** [deploy/Dockerfile](deploy/Dockerfile) builds a minimal distroless static image (`cmd/foregent` only, non-root UID `65532`).
+- **Container image:** [deploy/Dockerfile](deploy/Dockerfile) builds a minimal distroless static image (`cmd/foregent` only, non-root UID `65532`). Build from the repository root and push to your registry:
+  ```bash
+  docker build -f deploy/Dockerfile -t ghcr.io/jimpo/foregent:v0.1.0 .
+  docker push ghcr.io/jimpo/foregent:v0.1.0
+  ```
 - **Kubernetes Coordinator:** [deploy/k8s/coordinator.yaml](deploy/k8s/coordinator.yaml) (`replicas: 1`, `strategy: Recreate`), [deploy/k8s/secret.example.yaml](deploy/k8s/secret.example.yaml), and [deploy/config.example.toml](deploy/config.example.toml).
 - **Devbox Worker (Nix Home Manager):** [flake.nix](flake.nix) exports `packages.<system>.default` and `homeManagerModules.foregent-worker` ([deploy/nix/worker-module.nix](deploy/nix/worker-module.nix)).

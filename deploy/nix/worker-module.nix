@@ -33,9 +33,11 @@ let
 
   pathEntries =
     (map (p: "${p}/bin") cfg.extraPackages)
+    ++ cfg.extraPath
     ++ [
-      "${config.home.homeDirectory}/.nix-profile/bin"
+      "${config.home.profileDirectory}/bin"
       "${config.home.homeDirectory}/.local/bin"
+      "/run/current-system/sw/bin"
       "/usr/local/bin"
       "/usr/bin"
       "/bin"
@@ -90,6 +92,16 @@ in
       '';
     };
 
+    extraPath = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "/home/user/.local/share/pnpm/bin" ];
+      description = ''
+        Extra directories added to the Worker service PATH (e.g. pnpm/npm or
+        custom tool bin directories holding linearis, dotlink, or Harnesses).
+      '';
+    };
+
     extraPackages = lib.mkOption {
       type = lib.types.listOf lib.types.package;
       default = [
@@ -109,8 +121,6 @@ in
     systemd.user.services.foregent-worker = {
       Unit = {
         Description = "Foregent coding Worker";
-        After = [ "network-online.target" ];
-        Wants = [ "network-online.target" ];
       };
 
       Service = {
@@ -122,8 +132,9 @@ in
         ];
         Restart = "always";
         RestartSec = 5;
-        # Cleanly signal Worker and any subprocesses on unit stop.
-        KillMode = "control-group";
+        # Send SIGTERM only to foregent worker so it marks active Turns interrupted
+        # cleanly; systemd SIGKILLs remaining child processes after TimeoutStopSec.
+        KillMode = "mixed";
         TimeoutStopSec = 30;
       };
 

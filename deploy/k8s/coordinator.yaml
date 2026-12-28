@@ -63,7 +63,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: coordinator
-          image: ghcr.io/jimpo/foregent:latest
+          image: ghcr.io/jimpo/foregent:v0.1.0
           args:
             - coordinator
             - --config
@@ -130,11 +130,13 @@ kind: Ingress
 metadata:
   name: foregent-coordinator
   annotations:
-    # Keep long-lived Worker WebSockets open and allow GitHub's 25 MiB max webhook body.
+    # Annotations below target ingress-nginx (adjust for other Ingress controllers):
+    # keep long-lived Worker WebSockets open and allow GitHub's 25 MiB max webhook body.
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-body-size: "25m"
 spec:
+  ingressClassName: nginx
   tls:
     - hosts:
         - foregent.example.com

@@ -18,8 +18,7 @@
             version = "0.1.0";
             src = self;
             subPackages = [ "cmd/foregent" ];
-            # Replace with the computed hash on first `nix build` after go.sum changes.
-            vendorHash = pkgs.lib.fakeHash;
+            vendorHash = "sha256-sNLHDoJ05f2jneO/F2Ue38TdkB7j4usYm+lcfOY8Svo=";
             ldflags = [ "-s" "-w" ];
             meta = with pkgs.lib; {
               description = "Linear-driven multi-agent coding Coordinator and Worker";
@@ -42,6 +41,10 @@
         };
       });
 
-      homeManagerModules.foregent-worker = import ./deploy/nix/worker-module.nix;
+      homeManagerModules.foregent-worker = { pkgs, lib, ... }: {
+        imports = [ ./deploy/nix/worker-module.nix ];
+        services.foregent-worker.package =
+          lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      };
     };
 }

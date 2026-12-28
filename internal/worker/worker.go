@@ -789,6 +789,7 @@ func (w *Worker) stopAllActiveTurns() {
 	}
 	w.mu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, at := range turns {
 		at.mu.Lock()
 		at.stopped = true
@@ -796,9 +797,16 @@ func (w *Worker) stopAllActiveTurns() {
 		at.mu.Unlock()
 		at.cancelSetup()
 		if h != nil {
-			_ = h.Stop(context.Background())
+			wg.Add(1)
+			go func(handle harness.RunHandle) {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				_ = handle.Stop(ctx)
+			}(h)
 		}
 	}
+	wg.Wait()
 }
 
 func (t *activeTurn) isStopped() bool {
