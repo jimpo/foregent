@@ -3,6 +3,8 @@ package coordinator_test
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,7 @@ import (
 	"github.com/jimpo/foregent/internal/harness"
 	"github.com/jimpo/foregent/internal/linear"
 	"github.com/jimpo/foregent/internal/sim"
+	"github.com/jimpo/foregent/internal/worker"
 )
 
 type slowDeadlockPoster struct {
@@ -290,5 +293,102 @@ func TestE2E_ReplyToNewSessionDuringDeferredCleanup(t *testing.T) {
 	defer mu.Unlock()
 	if !strings.Contains(secondPrompt, "Also update docs") {
 		t.Fatalf("s2 prompt missing folded reply: %q", secondPrompt)
+	}
+}
+
+func TestE2E_CrossHarnessRoutingOnSameWorker(t *testing.T) {
+	var used []string
+	var mu sync.Mutex
+	mkHarness := func(name string) *fakeHarness {
+		return &fakeHarness{
+			name: name,
+			run: func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) *fakeHandle {
+				mu.Lock()
+				used = append(used, name)
+				mu.Unlock()
+				return &fakeHandle{
+					waitFn: func() (harness.RunResult, error) {
+						return harness.RunResult{HarnessSessionID: name + "-thread", FinalText: "done by " + name}, nil
+					},
+				}
+			},
+		}
+	}
+
+	tmp := t.TempDir()
+	bare, err := sim.InitBareGitRepo(tmp, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := config.Parse([]byte(singleRepoTOML))
+	s := sim.New("lin-sec", "gh-sec")
+	defer s.Close()
+	tp := linear.NewTokenProvider(s.URL(), "cid", "csec", nil)
+	lc := linear.NewClient(s.URL(), tp, nil)
+
+	coord := coordinator.New(coordinator.Options{
+		Config:              cfg,
+		LinearClient:        lc,
+		LinearWebhookSecret: "lin-sec",
+		WorkerTokens:        []string{"wk-tok"},
+		StartupGrace:        -1,
+	})
+	srv := httptest.NewServer(coord.Handler())
+	defer srv.Close()
+	defer coord.Close()
+	s.CoordinatorURL = srv.URL
+
+	workRoot := filepath.Join(tmp, "workroot")
+	gm := worker.NewGitManager(workRoot, "")
+	gm.RepoURLFunc = func(string) string { return bare }
+	wk, err := worker.New(worker.Options{
+		WorkerID:          "multi-wk",
+		CoordinatorURL:    "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/worker",
+		Token:             "wk-tok",
+		WorkRoot:          workRoot,
+		Tags:              []string{"devbox"},
+		MaxConcurrentRuns: 2,
+		Git:               gm,
+		Harnesses: map[string]harness.Harness{
+			"agy":    mkHarness("agy"),
+			"claude": mkHarness("claude"),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wkCtx, cancelWk := context.WithCancel(context.Background())
+	wkDone := make(chan error, 1)
+	go func() { wkDone <- wk.Run(wkCtx) }()
+	defer func() { cancelWk(); <-wkDone }()
+	time.Sleep(100 * time.Millisecond)
+
+	s.CreateIssue(sim.CreateIssueOpts{
+		Identifier:  "JIM-80",
+		Title:       "Cross harness",
+		Description: "[harness=claude] Use Claude here.",
+	})
+	sessID, err := s.DelegateIssue("JIM-80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = s.WaitForActivity(ctx, sessID, func(list []sim.RecordedActivity) bool {
+		for _, a := range list {
+			if a.Content["type"] == "response" && a.Content["body"] == "done by claude" {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		t.Fatalf("expected claude response: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(used) != 1 || used[0] != "claude" {
+		t.Fatalf("expected claude harness, got %v", used)
 	}
 }

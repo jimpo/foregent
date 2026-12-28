@@ -1744,7 +1744,7 @@ func (c *Coordinator) dispatchStartTurn(workerID string, frame protocol.StartTur
 		c.mu.Unlock()
 		return
 	}
-	if hydratedIssue != nil {
+	if hydratedIssue != nil && hydratedIssue.Title != "" {
 		if ss := is.sessions[frame.LinearSessionID]; ss != nil && ss.cachedIssue == nil {
 			ss.cachedIssue = hydratedIssue
 		}

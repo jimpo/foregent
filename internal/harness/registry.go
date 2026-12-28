@@ -6,6 +6,9 @@ import "os/exec"
 func DefaultRegistry() map[string]Harness {
 	candidates := []Harness{
 		NewAgy("agy"),
+		NewClaude("claude"),
+		NewCodex("codex"),
+		NewPi("pi"),
 	}
 	reg := make(map[string]Harness, len(candidates))
 	for _, h := range candidates {
