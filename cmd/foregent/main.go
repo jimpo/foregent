@@ -148,8 +148,11 @@ func runWorker(args []string, logger *slog.Logger) error {
 
 	// Read and immediately scrub FOREGENT_WORKER_TOKEN from process env so Harnesses
 	// and hooks never inherit it.
-	workerToken := os.Getenv("FOREGENT_WORKER_TOKEN")
+	workerToken := strings.TrimSpace(os.Getenv("FOREGENT_WORKER_TOKEN"))
 	_ = os.Unsetenv("FOREGENT_WORKER_TOKEN")
+	if workerToken == "" {
+		return fmt.Errorf("FOREGENT_WORKER_TOKEN environment variable is required")
+	}
 
 	harnesses := harness.DefaultRegistry()
 	if len(harnesses) == 0 {

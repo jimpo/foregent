@@ -1,0 +1,174 @@
+# Foregent Coordinator Kubernetes manifests.
+#
+# Invariant: Coordinator is stateless and MUST run with replicas: 1 and
+# strategy: Recreate so rollouts never split Workers and inbound webhooks
+# across two Pods (ARCHITECTURE.md §8.5).
+#
+# Apply secrets first (see deploy/k8s/secret.example.yaml) and customize the
+# ConfigMap and Ingress host below before applying.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: foregent-config
+data:
+  config.toml: |
+    default_harness = "agy"
+    github_bot_username = "my-agent-bot"
+    allowed_github_bots = []
+    debounce_seconds = 5
+
+    [default_models]
+    agy = "gemini-4-neon-high"
+    claude = "sonnet"
+    codex = "gpt-6.2-sol"
+
+    [repos.foregent]
+    github = "jimpo/foregent"
+    default_branch = "main"
+    merge_policy = "pr"
+    default_harness = "agy"
+    worker_tags = ["devbox"]
+
+    [repos.foregent.routing]
+    projects = ["Foregent"]
+    labels = ["foregent"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: foregent-coordinator
+  labels:
+    app.kubernetes.io/name: foregent-coordinator
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: foregent-coordinator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: foregent-coordinator
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: coordinator
+          image: ghcr.io/jimpo/foregent:latest
+          args:
+            - coordinator
+            - --config
+            - /etc/foregent/config.toml
+            - --listen
+            - :8080
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: foregent-secrets
+          volumeMounts:
+            - name: config
+              mountPath: /etc/foregent
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: config
+          configMap:
+            name: foregent-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: foregent-coordinator
+  labels:
+    app.kubernetes.io/name: foregent-coordinator
+spec:
+  selector:
+    app.kubernetes.io/name: foregent-coordinator
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: foregent-coordinator
+  annotations:
+    # Keep long-lived Worker WebSockets open and allow GitHub's 25 MiB max webhook body.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-body-size: "25m"
+spec:
+  tls:
+    - hosts:
+        - foregent.example.com
+      secretName: foregent-tls
+  rules:
+    - host: foregent.example.com
+      http:
+        paths:
+          # /api/status is intentionally omitted from public Ingress by default.
+          - path: /webhooks/linear
+            pathType: Exact
+            backend:
+              service:
+                name: foregent-coordinator
+                port:
+                  name: http
+          - path: /webhooks/github
+            pathType: Exact
+            backend:
+              service:
+                name: foregent-coordinator
+                port:
+                  name: http
+          - path: /ws/worker
+            pathType: Exact
+            backend:
+              service:
+                name: foregent-coordinator
+                port:
+                  name: http
+          - path: /healthz
+            pathType: Exact
+            backend:
+              service:
+                name: foregent-coordinator
+                port:
+                  name: http

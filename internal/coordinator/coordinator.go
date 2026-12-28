@@ -1148,19 +1148,25 @@ func (c *Coordinator) dispatchInitialTurnLocked(
 	ss.harness = harnessName
 	ss.model = modelName
 
-	branchName := issue.BranchName
+	branchName := is.branchName
 	if branchName == "" {
-		branchName = strings.ToLower(issue.Identifier)
+		branchName = issue.BranchName
+		if branchName == "" {
+			branchName = strings.ToLower(issue.Identifier)
+		}
+		is.branchName = branchName
 	}
-	baseBranch := baseOverride
-	if baseBranch == "" && issue.Parent != nil && issue.Parent.BranchName != "" {
-		baseBranch = issue.Parent.BranchName
-	}
+	baseBranch := is.baseBranch
 	if baseBranch == "" {
-		baseBranch = repo.DefaultBranch
+		baseBranch = baseOverride
+		if baseBranch == "" && issue.Parent != nil && issue.Parent.BranchName != "" {
+			baseBranch = issue.Parent.BranchName
+		}
+		if baseBranch == "" {
+			baseBranch = repo.DefaultBranch
+		}
+		is.baseBranch = baseBranch
 	}
-	is.branchName = branchName
-	is.baseBranch = baseBranch
 
 	prompt := BuildInitialPrompt(repo, issue, branchName, baseBranch, guidance, isMention, triggerComment)
 

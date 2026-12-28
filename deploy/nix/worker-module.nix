@@ -1,0 +1,135 @@
+# Nix Home Manager module for running a sticky devbox Foregent Worker.
+#
+# Usage in a Home Manager configuration:
+#   imports = [ foregent.homeManagerModules.foregent-worker ];
+#   services.foregent-worker = {
+#     enable = true;
+#     coordinatorUrl = "wss://foregent.example.com/ws/worker";
+#     tags = [ "devbox" "rust" ];
+#     maxConcurrentRuns = 3;
+#     environmentFile = "/run/secrets/foregent-worker.env";
+#   };
+#
+# Note (ADR-0003): Do not configure Linear/GitHub MCP servers in Harness global
+# configs on Worker hosts; agents use `gh` and `linearis` CLIs on PATH instead.
+{ config, lib, pkgs, ... }:
+
+let
+  cfg = config.services.foregent-worker;
+
+  args =
+    [
+      "${cfg.package}/bin/foregent"
+      "worker"
+      "--coordinator"
+      cfg.coordinatorUrl
+      "--work-root"
+      cfg.workRoot
+      "--max-concurrent-runs"
+      (toString cfg.maxConcurrentRuns)
+    ]
+    ++ lib.optionals (cfg.workerId != "") [ "--worker-id" cfg.workerId ]
+    ++ lib.optionals (cfg.tags != [ ]) [ "--tags" (lib.concatStringsSep "," cfg.tags) ];
+
+  pathEntries =
+    (map (p: "${p}/bin") cfg.extraPackages)
+    ++ [
+      "${config.home.homeDirectory}/.nix-profile/bin"
+      "${config.home.homeDirectory}/.local/bin"
+      "/usr/local/bin"
+      "/usr/bin"
+      "/bin"
+    ];
+in
+{
+  options.services.foregent-worker = {
+    enable = lib.mkEnableOption "Foregent devbox Worker systemd user service";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      description = "The foregent package providing bin/foregent.";
+    };
+
+    coordinatorUrl = lib.mkOption {
+      type = lib.types.str;
+      example = "wss://foregent.example.com/ws/worker";
+      description = "Coordinator outbound WebSocket URL.";
+    };
+
+    workRoot = lib.mkOption {
+      type = lib.types.str;
+      default = "${config.home.homeDirectory}/.foregent";
+      description = "Local disk root for Repo caches, Dotfiles Overlays, Worktrees, logs, and sessions.json.";
+    };
+
+    workerId = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      description = "Optional stable Worker identifier (defaults to machine hostname).";
+    };
+
+    maxConcurrentRuns = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 3;
+      description = "Maximum concurrent Harness Turns on this Worker.";
+    };
+
+    tags = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ "devbox" ];
+      description = "Worker tags matched against Repo worker_tags in Coordinator config.";
+    };
+
+    environmentFile = lib.mkOption {
+      type = lib.types.str;
+      example = "/run/secrets/foregent-worker.env";
+      description = ''
+        Path to a systemd EnvironmentFile containing FOREGENT_WORKER_TOKEN,
+        GITHUB_TOKEN (bot account), and any Harness auth/cache env vars
+        (e.g. SCCACHE_DIR, RUSTC_WRAPPER).
+      '';
+    };
+
+    extraPackages = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [
+        pkgs.git
+        pkgs.gh
+        pkgs.sccache
+      ];
+      description = ''
+        Packages prepended to the Worker service PATH. Also ensure dotlink,
+        linearis, and the desired Harness binaries (agy, claude, codex, pi) are
+        installed via extraPackages or the user profile.
+      '';
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    systemd.user.services.foregent-worker = {
+      Unit = {
+        Description = "Foregent coding Worker";
+        After = [ "network-online.target" ];
+        Wants = [ "network-online.target" ];
+      };
+
+      Service = {
+        Type = "simple";
+        ExecStart = lib.escapeShellArgs args;
+        EnvironmentFile = cfg.environmentFile;
+        Environment = [
+          "PATH=${lib.concatStringsSep ":" pathEntries}"
+        ];
+        Restart = "always";
+        RestartSec = 5;
+        # Cleanly signal Worker and any subprocesses on unit stop.
+        KillMode = "control-group";
+        TimeoutStopSec = 30;
+      };
+
+      Install = {
+        WantedBy = [ "default.target" ];
+      };
+    };
+  };
+}

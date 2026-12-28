@@ -566,9 +566,6 @@ func (h *WebhookHandler) handleWorkflowRun(repo config.RepoConfig, p *ghPayload)
 	for _, pr := range wr.PullRequests {
 		if pr.Head.Ref == wr.HeadBranch {
 			prNum = pr.Number
-			if key == "" {
-				key = h.resolveKey(repo, pr.Head.Ref)
-			}
 			// Drop stale CI failure if the webhook's attached PR already moved to a newer SHA.
 			if pr.Head.SHA != "" && wr.HeadSHA != "" && pr.Head.SHA != wr.HeadSHA {
 				return
@@ -608,27 +605,18 @@ func (h *WebhookHandler) handlePush(repo config.RepoConfig, p *ghPayload) {
 	if p.Deleted || p.Ref != "refs/heads/"+repo.DefaultBranch {
 		return
 	}
-	if h.client == nil || h.sink == nil {
+	if h.client == nil {
 		return
 	}
-	trackedKeys := h.sink.ActiveIssueKeysForRepo(repo.GitHub, config.MergePolicyPR)
-	if len(trackedKeys) == 0 {
+	if len(h.sink.ActiveIssueKeysForRepo(repo.GitHub, config.MergePolicyPR)) == 0 {
 		return
-	}
-	trackedSet := make(map[string]bool, len(trackedKeys))
-	for _, k := range trackedKeys {
-		trackedSet[k] = true
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	conflicting, err := h.client.ConflictingPRs(ctx, repo.GitHub, repo.DefaultBranch, func(branch string) string {
-		k := h.resolveKey(repo, branch)
-		if trackedSet[k] {
-			return k
-		}
-		return ""
+		return h.resolveKey(repo, branch)
 	})
 	if err != nil {
 		h.logger.Warn("github mergeability check failed after push to default branch", "repo", repo.GitHub, "err", err)

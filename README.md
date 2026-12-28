@@ -1,0 +1,70 @@
+# Foregent
+
+Foregent is a minimal, code-configured, Linear-driven multi-agent coding system written in Go (`module github.com/jimpo/foregent`). A stateless **Coordinator** receives Linear and GitHub webhooks and dispatches work over outbound WebSockets to connected **Workers**, which manage isolated `git worktree` checkouts and drive CLI coding **Harnesses** (`agy`, `claude`, `codex`, `pi`) programmatically.
+
+- Architecture & protocol spec: [ARCHITECTURE.md](ARCHITECTURE.md)
+- Canonical domain terminology: [GLOSSARY.md](GLOSSARY.md)
+- Architectural decisions: [docs/adr/](docs/adr/)
+
+## Build
+
+```bash
+go build -o bin/foregent ./cmd/foregent
+```
+
+## Run
+
+### Coordinator
+
+```bash
+export LINEAR_CLIENT_ID=...
+export LINEAR_CLIENT_SECRET=...
+export LINEAR_WEBHOOK_SECRET=...
+export GITHUB_WEBHOOK_SECRET=...   # requires github_bot_username in config.toml
+export GITHUB_TOKEN=...            # read-only token for PR & GraphQL mergeability checks
+export WORKER_TOKENS=...           # comma-separated static Bearer tokens (required)
+export STATUS_TOKEN=...            # optional Bearer token for GET /api/status
+
+./bin/foregent coordinator --config deploy/config.example.toml --listen :8080
+```
+
+### Worker
+
+```bash
+export FOREGENT_WORKER_TOKEN=...   # scrubbed from env before spawning Harnesses
+export GITHUB_TOKEN=...            # agentic GitHub bot token (read/write)
+
+./bin/foregent worker \
+  --coordinator wss://foregent.example.com/ws/worker \
+  --work-root ~/.foregent \
+  --max-concurrent-runs 3 \
+  --tags devbox
+```
+
+## Local Test-Drive (`foregent-sim`)
+
+Drive the unmodified Coordinator + Worker locally against an in-process wire-level Linear/GitHub simulator (`internal/sim`) with zero external API calls:
+
+```bash
+# Instant zero-cost smoke drive (built-in echo Harness)
+go run ./cmd/foregent-sim --harness echo
+
+# Drive a real local Harness (agy, claude, codex, or pi)
+go run ./cmd/foregent-sim --harness claude
+```
+
+## Testing
+
+```bash
+# Unit tests + wire-level Coordinator/Worker/GitHub/Linear E2E suite (offline)
+go test -race -count=1 ./...
+
+# Opt-in live contract tests against installed local Harness binaries & APIs
+go test -tags=contract -v ./internal/harness ./internal/linear ./internal/github
+```
+
+## Deployment
+
+- **Container image:** [deploy/Dockerfile](deploy/Dockerfile) builds a minimal distroless static image (`cmd/foregent` only, non-root UID `65532`).
+- **Kubernetes Coordinator:** [deploy/k8s/coordinator.yaml](deploy/k8s/coordinator.yaml) (`replicas: 1`, `strategy: Recreate`), [deploy/k8s/secret.example.yaml](deploy/k8s/secret.example.yaml), and [deploy/config.example.toml](deploy/config.example.toml).
+- **Devbox Worker (Nix Home Manager):** [flake.nix](flake.nix) exports `packages.<system>.default` and `homeManagerModules.foregent-worker` ([deploy/nix/worker-module.nix](deploy/nix/worker-module.nix)).

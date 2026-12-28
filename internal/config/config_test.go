@@ -88,3 +88,13 @@ github = "o/r"
 		t.Fatalf("GitHubBotUsername = %q, want trimmed", cfg.GitHubBotUsername)
 	}
 }
+
+func TestExampleConfigParses(t *testing.T) {
+	cfg, err := Load("../../deploy/config.example.toml")
+	if err != nil {
+		t.Fatalf("deploy/config.example.toml failed to load: %v", err)
+	}
+	if _, ok := cfg.Repos["foregent"]; !ok {
+		t.Fatalf("expected foregent repo in example config")
+	}
+}

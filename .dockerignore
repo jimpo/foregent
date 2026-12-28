@@ -1,0 +1,10 @@
+.git
+.agents
+.github
+cmd/foregent-sim
+deploy
+docs
+testdata
+*.md
+flake.nix
+flake.lock
