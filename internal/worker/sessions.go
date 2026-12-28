@@ -11,8 +11,8 @@ import (
 	"github.com/jimpo/foregent/internal/protocol"
 )
 
-// SessionStore persists local Sessions and Worktree setup completion markers
-// atomically at <work_root>/sessions.json.
+// SessionStore persists local Sessions, Worktree setup markers, and unacknowledged
+// TurnDone frames atomically at <work_root>/sessions.json.
 type SessionStore struct {
 	mu   sync.Mutex
 	path string
@@ -22,12 +22,13 @@ type SessionStore struct {
 type sessionDiskState struct {
 	Sessions        map[string]protocol.SessionInfo `json:"sessions"`
 	WorktreeSetupOK map[string]bool                 `json:"worktree_setup_ok,omitempty"`
+	UnackedDone     []protocol.TurnDoneFrame        `json:"unacked_done,omitempty"`
 }
 
-// LoadSessionStore loads sessions.json (creating empty state if absent) and converts
-// any stale ActiveTurnID markers from a prior crashed Worker process into returned
-// stale entries while clearing them on disk.
-func LoadSessionStore(path string) (*SessionStore, []protocol.SessionInfo, error) {
+// LoadSessionStore loads sessions.json (creating empty state if absent), converts
+// any stale ActiveTurnID markers from a prior crashed Worker process into durable
+// failed UnackedDone frames, and returns all persisted UnackedDone frames.
+func LoadSessionStore(path string) (*SessionStore, []protocol.TurnDoneFrame, error) {
 	s := &SessionStore{
 		path: path,
 		data: sessionDiskState{
@@ -55,20 +56,32 @@ func LoadSessionStore(path string) (*SessionStore, []protocol.SessionInfo, error
 		s.data.WorktreeSetupOK = make(map[string]bool)
 	}
 
-	var stale []protocol.SessionInfo
+	dirty := false
 	for id, sess := range s.data.Sessions {
 		if sess.ActiveTurnID != "" {
-			stale = append(stale, sess)
+			s.data.UnackedDone = append(s.data.UnackedDone, protocol.TurnDoneFrame{
+				Type:             protocol.TypeTurnDone,
+				LinearSessionID:  sess.LinearSessionID,
+				TurnID:           sess.ActiveTurnID,
+				Seq:              1,
+				HarnessSessionID: sess.HarnessSessionID,
+				Status:           protocol.StatusFailed,
+				Error:            "worker restarted while turn was active",
+			})
 			sess.ActiveTurnID = ""
 			s.data.Sessions[id] = sess
+			dirty = true
 		}
 	}
-	if len(stale) > 0 {
+	if dirty {
 		if err := s.saveLocked(); err != nil {
 			return nil, nil, err
 		}
 	}
-	return s, stale, nil
+
+	unacked := make([]protocol.TurnDoneFrame, len(s.data.UnackedDone))
+	copy(unacked, s.data.UnackedDone)
+	return s, unacked, nil
 }
 
 // Get returns a copy of a Session by LinearSessionID.
@@ -95,6 +108,38 @@ func (s *SessionStore) Upsert(sess protocol.SessionInfo) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.data.Sessions[sess.LinearSessionID] = sess
+	return s.saveLocked()
+}
+
+// CompleteTurn atomically clears ActiveTurnID on sess and persists the TurnDoneFrame
+// in UnackedDone so a SIGTERM/crash between clearing ActiveTurnID and sending TurnDone
+// can never lose TurnDone.
+func (s *SessionStore) CompleteTurn(sess protocol.SessionInfo, done protocol.TurnDoneFrame) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess.ActiveTurnID = ""
+	s.data.Sessions[sess.LinearSessionID] = sess
+	s.data.UnackedDone = append(s.data.UnackedDone, done)
+	return s.saveLocked()
+}
+
+// AckTurnDone removes the acknowledged TurnDoneFrame from disk.
+func (s *SessionStore) AckTurnDone(turnID string, seq int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.data.UnackedDone[:0]
+	removed := false
+	for _, d := range s.data.UnackedDone {
+		if d.TurnID == turnID && d.Seq == seq {
+			removed = true
+			continue
+		}
+		out = append(out, d)
+	}
+	if !removed {
+		return nil
+	}
+	s.data.UnackedDone = out
 	return s.saveLocked()
 }
 

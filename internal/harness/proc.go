@@ -15,11 +15,17 @@ import (
 
 const DefaultOutputLimit = 500
 
-// ConfigureProcessGroup puts cmd in its own process group so Stop can signal
-// the entire subprocess tree rather than only the direct child.
+// ConfigureProcessGroup puts cmd in its own process group so Stop and context
+// cancellation signal the entire subprocess tree rather than only the direct child.
 func ConfigureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 5 * time.Second
+	if cmd.Cancel != nil {
+		cmd.Cancel = func() error {
+			SignalProcessGroup(cmd, syscall.SIGKILL)
+			return nil
+		}
+	}
 }
 
 // SignalProcessGroup sends sig to cmd's process group (best effort).
@@ -67,16 +73,17 @@ func ReadLines(r io.Reader, onLine func(line []byte)) error {
 	}
 }
 
-// MergeEnv overlays overrides onto os.Environ(), replacing existing keys.
+// MergeEnv overlays overrides onto os.Environ(), replacing existing keys and
+// stripping sensitive Worker auth variables so Harnesses never inherit them.
 func MergeEnv(overrides map[string]string) []string {
-	if len(overrides) == 0 {
-		return os.Environ()
-	}
 	base := os.Environ()
 	out := make([]string, 0, len(base)+len(overrides))
 	for _, kv := range base {
 		k, _, ok := strings.Cut(kv, "=")
 		if ok {
+			if k == "FOREGENT_WORKER_TOKEN" {
+				continue
+			}
 			if _, replaced := overrides[k]; replaced {
 				continue
 			}

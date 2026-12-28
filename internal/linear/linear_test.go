@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -132,5 +134,31 @@ func TestFirstStartedState(t *testing.T) {
 	got, ok := FirstStartedState(states)
 	if !ok || got.ID != "s2" {
 		t.Fatalf("FirstStartedState = %+v (%v), want s2", got, ok)
+	}
+}
+
+func TestWebhookFixtures(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "webhooks", "linear_agent_session_created.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := ParseWebhook(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Type != "AgentSessionEvent" || p.Action != "created" || p.AgentSession.IsMentionTriggered() {
+		t.Fatalf("unexpected created fixture parse: %+v", p)
+	}
+
+	rawStop, err := os.ReadFile(filepath.Join("..", "..", "testdata", "webhooks", "linear_agent_session_prompted_stop.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pStop, err := ParseWebhook(rawStop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pStop.AgentActivity.IsStopSignal() {
+		t.Fatalf("expected stop signal from fixture: %+v", pStop)
 	}
 }

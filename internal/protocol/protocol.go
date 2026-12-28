@@ -65,6 +65,9 @@ type SessionInfo struct {
 	IssueKey         string    `json:"issue_key"`
 	Repo             string    `json:"repo"`
 	Harness          string    `json:"harness"`
+	Model            string    `json:"model,omitempty"`
+	BranchName       string    `json:"branch_name,omitempty"`
+	BaseBranch       string    `json:"base_branch,omitempty"`
 	HarnessSessionID string    `json:"harness_session_id,omitempty"`
 	Delegated        bool      `json:"delegated"`
 	CreatedAt        time.Time `json:"created_at"`

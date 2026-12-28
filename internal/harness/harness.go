@@ -1,9 +1,6 @@
 package harness
 
-import (
-	"context"
-	"os/exec"
-)
+import "context"
 
 // Event kind constants produced by Harness adapters (Worker performs 1-behind
 // buffering on EventText to emit protocol EventThought / TurnDone.FinalText).
@@ -52,15 +49,4 @@ type RunHandle interface {
 type Harness interface {
 	Name() string
 	Start(ctx context.Context, req RunRequest, emit func(NormalizedEvent)) (RunHandle, error)
-}
-
-// DetectInstalled filters names to those currently executable on PATH.
-func DetectInstalled(names []string) []string {
-	var found []string
-	for _, name := range names {
-		if _, err := exec.LookPath(name); err == nil {
-			found = append(found, name)
-		}
-	}
-	return found
 }

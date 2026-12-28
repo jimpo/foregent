@@ -1,0 +1,32 @@
+{
+  "type": "AgentSessionEvent",
+  "action": "prompted",
+  "organizationId": "org-example",
+  "webhookTimestamp": 1735420860000,
+  "actor": {
+    "id": "user-human-1",
+    "name": "Jim",
+    "type": "user"
+  },
+  "agentSession": {
+    "id": "session-example-1",
+    "issueId": "issue-uuid-42",
+    "issue": {
+      "id": "issue-uuid-42",
+      "identifier": "JIM-42",
+      "title": "Add streaming telemetry"
+    }
+  },
+  "agentActivity": {
+    "id": "activity-stop-1",
+    "signal": "stop",
+    "content": {
+      "type": "prompt",
+      "body": "stop"
+    },
+    "user": {
+      "id": "user-human-1",
+      "name": "Jim"
+    }
+  }
+}

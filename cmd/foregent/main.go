@@ -65,6 +65,11 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 		return fmt.Errorf("--config is required")
 	}
 
+	workerTokens := splitCSV(os.Getenv("WORKER_TOKENS"))
+	if len(workerTokens) == 0 {
+		return fmt.Errorf("WORKER_TOKENS environment variable is required")
+	}
+
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		return err
@@ -78,7 +83,7 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 		Config:              cfg,
 		LinearClient:        linearClient,
 		LinearWebhookSecret: os.Getenv("LINEAR_WEBHOOK_SECRET"),
-		WorkerTokens:        splitCSV(os.Getenv("WORKER_TOKENS")),
+		WorkerTokens:        workerTokens,
 		StatusToken:         os.Getenv("STATUS_TOKEN"),
 		Logger:              logger,
 	})
@@ -127,6 +132,11 @@ func runWorker(args []string, logger *slog.Logger) error {
 		return fmt.Errorf("--coordinator is required")
 	}
 
+	// Read and immediately scrub FOREGENT_WORKER_TOKEN from process env so Harnesses
+	// and hooks never inherit it.
+	workerToken := os.Getenv("FOREGENT_WORKER_TOKEN")
+	_ = os.Unsetenv("FOREGENT_WORKER_TOKEN")
+
 	harnesses := harness.DefaultRegistry()
 	if len(harnesses) == 0 {
 		return fmt.Errorf("no supported Harness binaries found on PATH")
@@ -135,7 +145,7 @@ func runWorker(args []string, logger *slog.Logger) error {
 	wk, err := worker.New(worker.Options{
 		WorkerID:          *workerID,
 		CoordinatorURL:    *coordURL,
-		Token:             os.Getenv("FOREGENT_WORKER_TOKEN"),
+		Token:             workerToken,
 		WorkRoot:          *workRoot,
 		Tags:              splitCSV(*tagsFlag),
 		MaxConcurrentRuns: *maxRuns,

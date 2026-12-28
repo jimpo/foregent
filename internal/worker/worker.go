@@ -21,6 +21,8 @@ import (
 
 const (
 	maxUnackedEvents = 1024
+	maxUnackedBytes  = 1 << 20 // 1 MiB, well under the 4 MiB WS frame limit
+	maxTextBodyRunes = 8192
 	pingInterval     = 20 * time.Second
 	writeTimeout     = 10 * time.Second
 )
@@ -48,12 +50,15 @@ type Worker struct {
 	sessions  *SessionStore
 	harnesses map[string]harness.Harness
 
+	turnWG sync.WaitGroup
+
 	mu            sync.Mutex
 	activeTurns   map[string]*activeTurn // turn_id -> activeTurn
 	activeByIssue map[string]int         // issue_key -> count of live turns
 	seenTurns     map[string]struct{}    // recent/active turn_ids for start_turn idempotency
 	seenOrder     []string
 	unackedEvents []protocol.TurnEventFrame
+	unackedBytes  int
 	unackedDone   []protocol.TurnDoneFrame
 	conn          *connWriter
 }
@@ -80,23 +85,28 @@ func (t *activeTurn) nextSeq() int64 {
 type connWriter struct {
 	ws     *websocket.Conn
 	sendCh chan []byte
+	cancel context.CancelFunc
 	closed atomic.Bool
 }
 
-func (cw *connWriter) enqueue(data []byte) bool {
+// enqueue pushes data to the connection's writer channel. If the channel is full,
+// it cancels the connection immediately so reconnect replays unacked frames via register.
+func (cw *connWriter) enqueue(data []byte) {
 	if cw == nil || cw.closed.Load() {
-		return false
+		return
 	}
 	select {
 	case cw.sendCh <- data:
-		return true
 	default:
-		return false
+		cw.closed.Store(true)
+		if cw.cancel != nil {
+			cw.cancel()
+		}
 	}
 }
 
-// New creates a Worker, loading <work_root>/sessions.json and converting any stale
-// active Turn markers from a prior crashed Worker into unacked failed TurnDone frames.
+// New creates a Worker, loading <work_root>/sessions.json and restoring any durable
+// unacked TurnDone frames (including stale active turns from a prior crash).
 func New(opts Options) (*Worker, error) {
 	if opts.WorkerID == "" {
 		host, _ := os.Hostname()
@@ -119,7 +129,7 @@ func New(opts Options) (*Worker, error) {
 	if gm == nil {
 		gm = NewGitManager(opts.WorkRoot, opts.GitHubToken)
 	}
-	store, stale, err := LoadSessionStore(filepath.Join(opts.WorkRoot, "sessions.json"))
+	store, unackedDone, err := LoadSessionStore(filepath.Join(opts.WorkRoot, "sessions.json"))
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +138,7 @@ func New(opts Options) (*Worker, error) {
 		harnesses = make(map[string]harness.Harness)
 	}
 
-	w := &Worker{
+	return &Worker{
 		opts:          opts,
 		logger:        opts.Logger,
 		git:           gm,
@@ -137,23 +147,12 @@ func New(opts Options) (*Worker, error) {
 		activeTurns:   make(map[string]*activeTurn),
 		activeByIssue: make(map[string]int),
 		seenTurns:     make(map[string]struct{}),
-	}
-
-	for _, s := range stale {
-		w.unackedDone = append(w.unackedDone, protocol.TurnDoneFrame{
-			Type:             protocol.TypeTurnDone,
-			LinearSessionID:  s.LinearSessionID,
-			TurnID:           s.ActiveTurnID,
-			Seq:              1,
-			HarnessSessionID: s.HarnessSessionID,
-			Status:           protocol.StatusFailed,
-			Error:            "worker restarted while turn was active",
-		})
-	}
-	return w, nil
+		unackedDone:   unackedDone,
+	}, nil
 }
 
 // Run connects to the Coordinator and maintains the WebSocket loop until ctx is canceled.
+// On cancellation, it stops all active Turns and waits for them to persist TurnDone before returning.
 func (w *Worker) Run(ctx context.Context) error {
 	backoff := 250 * time.Millisecond
 	const maxBackoff = 10 * time.Second
@@ -161,6 +160,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	for {
 		if ctx.Err() != nil {
 			w.stopAllActiveTurns()
+			w.turnWG.Wait()
 			return ctx.Err()
 		}
 
@@ -168,6 +168,7 @@ func (w *Worker) Run(ctx context.Context) error {
 		err := w.runOnce(ctx)
 		if ctx.Err() != nil {
 			w.stopAllActiveTurns()
+			w.turnWG.Wait()
 			return ctx.Err()
 		}
 		if time.Since(start) > 15*time.Second {
@@ -178,6 +179,7 @@ func (w *Worker) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			w.stopAllActiveTurns()
+			w.turnWG.Wait()
 			return ctx.Err()
 		case <-time.After(backoff):
 		}
@@ -205,24 +207,15 @@ func (w *Worker) runOnce(ctx context.Context) error {
 	cw := &connWriter{
 		ws:     ws,
 		sendCh: make(chan []byte, 256),
+		cancel: cancelConn,
 	}
 
-	// Send initial register frame synchronously before starting read loop so the
-	// Coordinator atomically reconciles sessions + unacked frames first.
-	regBytes, err := w.buildRegisterBytes()
+	// Atomically snapshot unacked frames AND attach w.conn under one lock so no
+	// TurnEvent/TurnDone emitted concurrently can fall between register and sendCh.
+	regBytes, err := w.snapshotRegisterAndAttach(cw)
 	if err != nil {
 		return err
 	}
-	writeCtx, cancelWrite := context.WithTimeout(connCtx, writeTimeout)
-	err = ws.Write(writeCtx, websocket.MessageText, regBytes)
-	cancelWrite()
-	if err != nil {
-		return fmt.Errorf("write register: %w", err)
-	}
-
-	w.mu.Lock()
-	w.conn = cw
-	w.mu.Unlock()
 	defer func() {
 		cw.closed.Store(true)
 		w.mu.Lock()
@@ -232,7 +225,15 @@ func (w *Worker) runOnce(ctx context.Context) error {
 		w.mu.Unlock()
 	}()
 
-	// Single writer goroutine + periodic ping.
+	// Write register synchronously FIRST, then start the writer goroutine to drain
+	// frames queued since snapshot.
+	writeCtx, cancelWrite := context.WithTimeout(connCtx, writeTimeout)
+	err = ws.Write(writeCtx, websocket.MessageText, regBytes)
+	cancelWrite()
+	if err != nil {
+		return fmt.Errorf("write register: %w", err)
+	}
+
 	writeErrCh := make(chan error, 1)
 	go func() {
 		ticker := time.NewTicker(pingInterval)
@@ -275,18 +276,21 @@ func (w *Worker) runOnce(ctx context.Context) error {
 	}
 }
 
-func (w *Worker) buildRegisterBytes() ([]byte, error) {
+func (w *Worker) snapshotRegisterAndAttach(cw *connWriter) ([]byte, error) {
 	harnessNames := make([]string, 0, len(w.harnesses))
 	for name := range w.harnesses {
 		harnessNames = append(harnessNames, name)
 	}
 	sort.Strings(harnessNames)
+	cloned := w.git.ClonedRepos()
 
 	w.mu.Lock()
+	sessions := w.sessions.All()
 	unackedEv := make([]protocol.TurnEventFrame, len(w.unackedEvents))
 	copy(unackedEv, w.unackedEvents)
 	unackedDone := make([]protocol.TurnDoneFrame, len(w.unackedDone))
 	copy(unackedDone, w.unackedDone)
+	w.conn = cw
 	w.mu.Unlock()
 
 	reg := protocol.RegisterFrame{
@@ -295,8 +299,8 @@ func (w *Worker) buildRegisterBytes() ([]byte, error) {
 		Tags:              w.opts.Tags,
 		MaxConcurrentRuns: w.opts.MaxConcurrentRuns,
 		Harnesses:         harnessNames,
-		ClonedRepos:       w.git.ClonedRepos(),
-		Sessions:          w.sessions.All(),
+		ClonedRepos:       cloned,
+		Sessions:          sessions,
 		UnackedEvents:     unackedEv,
 		UnackedDone:       unackedDone,
 	}
@@ -342,25 +346,34 @@ func (w *Worker) handleFrame(ctx context.Context, raw []byte) {
 
 func (w *Worker) handleAck(f protocol.AckFrame) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-
 	evOut := w.unackedEvents[:0]
 	for _, ev := range w.unackedEvents {
 		if ev.TurnID == f.TurnID && ev.Seq == f.Seq {
+			w.unackedBytes -= eventSize(ev)
 			continue
 		}
 		evOut = append(evOut, ev)
 	}
 	w.unackedEvents = evOut
+	if w.unackedBytes < 0 {
+		w.unackedBytes = 0
+	}
 
 	doneOut := w.unackedDone[:0]
+	removedDone := false
 	for _, d := range w.unackedDone {
 		if d.TurnID == f.TurnID && d.Seq == f.Seq {
+			removedDone = true
 			continue
 		}
 		doneOut = append(doneOut, d)
 	}
 	w.unackedDone = doneOut
+	w.mu.Unlock()
+
+	if removedDone {
+		_ = w.sessions.AckTurnDone(f.TurnID, f.Seq)
+	}
 }
 
 func (w *Worker) handleStartTurn(ctx context.Context, f protocol.StartTurnFrame) {
@@ -381,6 +394,7 @@ func (w *Worker) handleStartTurn(ctx context.Context, f protocol.StartTurnFrame)
 	}
 	w.activeTurns[f.TurnID] = at
 	w.activeByIssue[f.IssueKey]++
+	w.turnWG.Add(1)
 	w.mu.Unlock()
 
 	go w.executeTurn(turnCtx, at, f)
@@ -397,6 +411,7 @@ func (w *Worker) recordSeenTurnLocked(turnID string) {
 }
 
 func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol.StartTurnFrame) {
+	defer w.turnWG.Done()
 	defer func() {
 		at.cancelSetup()
 		w.mu.Lock()
@@ -408,7 +423,7 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		w.mu.Unlock()
 	}()
 
-	// Persist active turn marker before doing any work so restarts detect interrupted turns.
+	// Persist active turn marker and full session metadata before doing any work.
 	sess, existed := w.sessions.Get(f.LinearSessionID)
 	if !existed {
 		sess = protocol.SessionInfo{
@@ -416,11 +431,23 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 			IssueKey:        f.IssueKey,
 			Repo:            f.RepoSpec.Name,
 			Harness:         f.Harness,
+			Model:           f.Model,
+			BranchName:      f.BranchName,
+			BaseBranch:      f.BaseBranch,
 			Delegated:       f.Delegated,
 			CreatedAt:       time.Now().UTC(),
 		}
 	}
 	sess.ActiveTurnID = f.TurnID
+	if f.Model != "" {
+		sess.Model = f.Model
+	}
+	if f.BranchName != "" {
+		sess.BranchName = f.BranchName
+	}
+	if f.BaseBranch != "" {
+		sess.BaseBranch = f.BaseBranch
+	}
 	if f.ResumeSessionID != "" && sess.HarnessSessionID == "" {
 		sess.HarnessSessionID = f.ResumeSessionID
 	}
@@ -449,7 +476,6 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		_ = w.sessions.MarkWorktreeSetupOK(f.RepoSpec.GitHub, f.IssueKey, true)
 	}
 
-	// If stop_turn arrived during worktree setup, exit cleanly before launching Harness.
 	if at.isStopped() || turnCtx.Err() != nil {
 		w.finishTurn(at, sess, protocol.StatusInterrupted, "", "")
 		return
@@ -457,6 +483,20 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 
 	rawLogPath := filepath.Join(w.opts.WorkRoot, "logs", f.IssueKey, f.TurnID+".jsonl")
 	_ = os.MkdirAll(filepath.Dir(rawLogPath), 0o755)
+
+	makeEvent := func(kind, toolName, toolCallID, param, body string) protocol.TurnEventFrame {
+		return protocol.TurnEventFrame{
+			Type:            protocol.TypeTurnEvent,
+			LinearSessionID: f.LinearSessionID,
+			TurnID:          f.TurnID,
+			Seq:             at.nextSeq(),
+			Kind:            kind,
+			ToolName:        toolName,
+			ToolCallID:      toolCallID,
+			Parameter:       param,
+			Body:            body,
+		}
+	}
 
 	// Worker-side 1-behind assistant text buffer (ARCHITECTURE.md §5.3).
 	var textMu sync.Mutex
@@ -466,16 +506,9 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		if pendingText == "" {
 			return
 		}
-		body := pendingText
+		body := harness.Truncate(pendingText, maxTextBodyRunes)
 		pendingText = ""
-		w.sendTurnEvent(protocol.TurnEventFrame{
-			Type:            protocol.TypeTurnEvent,
-			LinearSessionID: f.LinearSessionID,
-			TurnID:          f.TurnID,
-			Seq:             at.nextSeq(),
-			Kind:            protocol.EventThought,
-			Body:            body,
-		})
+		w.sendTurnEvent(makeEvent(protocol.EventThought, "", "", "", body))
 	}
 
 	emit := func(ev harness.NormalizedEvent) {
@@ -494,49 +527,28 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 			if ev.Body == "" {
 				return
 			}
-			w.sendTurnEvent(protocol.TurnEventFrame{
-				Type:            protocol.TypeTurnEvent,
-				LinearSessionID: f.LinearSessionID,
-				TurnID:          f.TurnID,
-				Seq:             at.nextSeq(),
-				Kind:            protocol.EventThought,
-				Body:            ev.Body,
-			})
+			w.sendTurnEvent(makeEvent(protocol.EventThought, "", "", "", harness.Truncate(ev.Body, maxTextBodyRunes)))
 		case harness.EventActionStart:
 			flushPendingText()
-			w.sendTurnEvent(protocol.TurnEventFrame{
-				Type:            protocol.TypeTurnEvent,
-				LinearSessionID: f.LinearSessionID,
-				TurnID:          f.TurnID,
-				Seq:             at.nextSeq(),
-				Kind:            protocol.EventActionStart,
-				ToolName:        ev.ToolName,
-				ToolCallID:      ev.ToolCallID,
-				Parameter:       harness.Truncate(ev.Parameter, harness.DefaultOutputLimit),
-			})
+			w.sendTurnEvent(makeEvent(
+				protocol.EventActionStart,
+				ev.ToolName,
+				ev.ToolCallID,
+				harness.Truncate(ev.Parameter, harness.DefaultOutputLimit),
+				"",
+			))
 		case harness.EventActionEnd:
 			flushPendingText()
-			w.sendTurnEvent(protocol.TurnEventFrame{
-				Type:            protocol.TypeTurnEvent,
-				LinearSessionID: f.LinearSessionID,
-				TurnID:          f.TurnID,
-				Seq:             at.nextSeq(),
-				Kind:            protocol.EventActionEnd,
-				ToolName:        ev.ToolName,
-				ToolCallID:      ev.ToolCallID,
-				Parameter:       harness.Truncate(ev.Parameter, harness.DefaultOutputLimit),
-				Body:            harness.Truncate(ev.Body, harness.DefaultOutputLimit),
-			})
+			w.sendTurnEvent(makeEvent(
+				protocol.EventActionEnd,
+				ev.ToolName,
+				ev.ToolCallID,
+				harness.Truncate(ev.Parameter, harness.DefaultOutputLimit),
+				harness.Truncate(ev.Body, harness.DefaultOutputLimit),
+			))
 		case harness.EventError:
 			flushPendingText()
-			w.sendTurnEvent(protocol.TurnEventFrame{
-				Type:            protocol.TypeTurnEvent,
-				LinearSessionID: f.LinearSessionID,
-				TurnID:          f.TurnID,
-				Seq:             at.nextSeq(),
-				Kind:            protocol.EventError,
-				Body:            ev.Body,
-			})
+			w.sendTurnEvent(makeEvent(protocol.EventError, "", "", "", harness.Truncate(ev.Body, maxTextBodyRunes)))
 		}
 	}
 
@@ -587,21 +599,20 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 	}
 	textMu.Unlock()
 
+	finalText = harness.Truncate(finalText, maxTextBodyRunes)
+
 	if at.isStopped() || res.Interrupted {
 		w.finishTurn(at, sess, protocol.StatusInterrupted, finalText, "")
 		return
 	}
 	if waitErr != nil {
-		w.finishTurn(at, sess, protocol.StatusFailed, finalText, waitErr.Error())
+		w.finishTurn(at, sess, protocol.StatusFailed, finalText, harness.Truncate(waitErr.Error(), maxTextBodyRunes))
 		return
 	}
 	w.finishTurn(at, sess, protocol.StatusCompleted, finalText, "")
 }
 
 func (w *Worker) finishTurn(at *activeTurn, sess protocol.SessionInfo, status, finalText, errMsg string) {
-	sess.ActiveTurnID = ""
-	_ = w.sessions.Upsert(sess)
-
 	done := protocol.TurnDoneFrame{
 		Type:             protocol.TypeTurnDone,
 		LinearSessionID:  at.linearSessionID,
@@ -612,6 +623,8 @@ func (w *Worker) finishTurn(at *activeTurn, sess protocol.SessionInfo, status, f
 		FinalText:        finalText,
 		Error:            errMsg,
 	}
+	// Atomically clear ActiveTurnID and persist TurnDone in sessions.json BEFORE sending.
+	_ = w.sessions.CompleteTurn(sess, done)
 	w.sendTurnDone(done)
 }
 
@@ -688,27 +701,34 @@ func (w *Worker) sendTurnEvent(ev protocol.TurnEventFrame) {
 	if err != nil {
 		return
 	}
+	sz := eventSize(ev)
 	w.mu.Lock()
-	if len(w.unackedEvents) >= maxUnackedEvents {
+	for len(w.unackedEvents) >= maxUnackedEvents || (w.unackedBytes+sz > maxUnackedBytes && len(w.unackedEvents) > 0) {
 		w.dropLowPriorityUnackedLocked()
 	}
 	w.unackedEvents = append(w.unackedEvents, ev)
+	w.unackedBytes += sz
 	cw := w.conn
 	w.mu.Unlock()
 	cw.enqueue(data)
 }
 
 func (w *Worker) dropLowPriorityUnackedLocked() {
-	// Drop the oldest thought or ephemeral action_start; never drop errors or turn_done.
 	for i, ev := range w.unackedEvents {
 		if ev.Kind == protocol.EventThought || ev.Kind == protocol.EventActionStart {
+			w.unackedBytes -= eventSize(ev)
 			w.unackedEvents = append(w.unackedEvents[:i], w.unackedEvents[i+1:]...)
 			return
 		}
 	}
 	if len(w.unackedEvents) > 0 {
+		w.unackedBytes -= eventSize(w.unackedEvents[0])
 		w.unackedEvents = w.unackedEvents[1:]
 	}
+}
+
+func eventSize(ev protocol.TurnEventFrame) int {
+	return len(ev.Body) + len(ev.Parameter) + len(ev.ToolName) + len(ev.ToolCallID) + 128
 }
 
 func (w *Worker) sendTurnDone(done protocol.TurnDoneFrame) {

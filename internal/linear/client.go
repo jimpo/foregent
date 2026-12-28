@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,32 @@ import (
 	"sync"
 	"time"
 )
+
+// HTTPError represents a non-200 HTTP response from Linear.
+type HTTPError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("linear graphql HTTP %d: %s", e.StatusCode, e.Body)
+}
+
+// IsRetryable reports whether err is a transient network error, 429, or 5xx.
+func IsRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode == http.StatusTooManyRequests || httpErr.StatusCode >= 500
+	}
+	// GraphQL application errors are returned as plain errors with "linear graphql error:" prefix.
+	if strings.Contains(err.Error(), "linear graphql error:") || strings.Contains(err.Error(), "returned success=false") {
+		return false
+	}
+	return true
+}
 
 // Client calls Linear's GraphQL API using a TokenProvider with single-retry 401 refresh.
 type Client struct {
@@ -126,7 +153,7 @@ func (c *Client) GraphQL(ctx context.Context, query string, variables map[string
 		}
 	}
 	if status != http.StatusOK {
-		return fmt.Errorf("linear graphql HTTP %d: %s", status, strings.TrimSpace(string(body)))
+		return &HTTPError{StatusCode: status, Body: strings.TrimSpace(string(body))}
 	}
 	var env struct {
 		Data   json.RawMessage `json:"data"`

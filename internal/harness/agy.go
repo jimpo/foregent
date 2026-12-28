@@ -10,12 +10,13 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
 var errSteerClosed = errors.New("harness stdin already closed")
 
-// Agy adapts the Antigravity CLI (`agy`) via --input-format stream-json
+// Agy adapts the Antigravity CLI (`agy`) via --no-server --input-format stream-json
 // --output-format stream-json.
 type Agy struct {
 	Binary string
@@ -32,7 +33,12 @@ func NewAgy(binary string) *Agy {
 func (a *Agy) Name() string { return "agy" }
 
 func (a *Agy) Start(ctx context.Context, req RunRequest, emit func(NormalizedEvent)) (RunHandle, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
 	args := []string{
+		"--no-server",
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--dangerously-skip-permissions",
@@ -77,25 +83,30 @@ func (a *Agy) Start(ctx context.Context, req RunRequest, emit func(NormalizedEve
 	h := &agyHandle{
 		cmd:           cmd,
 		stdin:         stdin,
+		stdinCh:       make(chan []byte, 32),
 		emit:          emit,
 		logFile:       logFile,
 		pendingTurns:  1,
 		done:          make(chan struct{}),
 		startedTools:  make(map[string]string),
 		finishedTools: make(map[string]bool),
+		stepText:      make(map[int]*strings.Builder),
 	}
 
-	// Send initial prompt as an NDJSON stream-json user message.
-	if err := h.writeUserMessageLocked(req.Prompt); err != nil {
+	// Queue initial prompt non-blockingly so Start never blocks if agy stalls before reading stdin.
+	line, err := encodeAgyUserMessage(req.Prompt)
+	if err != nil {
 		_ = stdin.Close()
-		StopProcessGroup(cmd, h.done, 2*time.Second)
+		SignalProcessGroup(cmd, syscall.SIGKILL)
 		_ = cmd.Wait()
 		if logFile != nil {
 			_ = logFile.Close()
 		}
-		return nil, fmt.Errorf("write initial agy prompt: %w", err)
+		return nil, fmt.Errorf("encode initial agy prompt: %w", err)
 	}
+	h.stdinCh <- line
 
+	go h.stdinLoop()
 	go h.run(stdout, stderr)
 	return h, nil
 }
@@ -103,6 +114,7 @@ func (a *Agy) Start(ctx context.Context, req RunRequest, emit func(NormalizedEve
 type agyHandle struct {
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
+	stdinCh chan []byte
 	emit    func(NormalizedEvent)
 	logFile *os.File
 
@@ -110,12 +122,14 @@ type agyHandle struct {
 	stdinClosed   bool
 	stopped       bool
 	pendingTurns  int
+	sawResult     bool
 	sessionID     string
 	finalText     string
 	lastErr       string
 	interrupted   bool
-	startedTools  map[string]string // step/tool id -> tool name
+	startedTools  map[string]string
 	finishedTools map[string]bool
+	stepText      map[int]*strings.Builder
 
 	done    chan struct{}
 	waitErr error
@@ -128,40 +142,58 @@ type agyInputMsg struct {
 	} `json:"message"`
 }
 
-func (h *agyHandle) writeUserMessageLocked(content string) error {
+func encodeAgyUserMessage(content string) ([]byte, error) {
 	var msg agyInputMsg
 	msg.Event = "user"
 	msg.Message.Content = content
 	line, err := json.Marshal(msg)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	line = append(line, '\n')
-	_, err = h.stdin.Write(line)
-	return err
+	return append(line, '\n'), nil
+}
+
+func (h *agyHandle) stdinLoop() {
+	defer h.stdin.Close()
+	for line := range h.stdinCh {
+		if _, err := h.stdin.Write(line); err != nil {
+			return
+		}
+	}
+}
+
+func (h *agyHandle) closeStdinLocked() {
+	if h.stdinClosed {
+		return
+	}
+	h.stdinClosed = true
+	close(h.stdinCh)
 }
 
 func (h *agyHandle) Steer(_ context.Context, message string) error {
+	line, err := encodeAgyUserMessage(message)
+	if err != nil {
+		return err
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.stdinClosed || h.stopped {
 		return errSteerClosed
 	}
-	if err := h.writeUserMessageLocked(message); err != nil {
-		return err
+	select {
+	case h.stdinCh <- line:
+		h.pendingTurns++
+		return nil
+	default:
+		return errSteerClosed
 	}
-	h.pendingTurns++
-	return nil
 }
 
 func (h *agyHandle) Stop(_ context.Context) error {
 	h.mu.Lock()
 	h.stopped = true
 	h.interrupted = true
-	if !h.stdinClosed {
-		h.stdinClosed = true
-		_ = h.stdin.Close()
-	}
+	h.closeStdinLocked()
 	h.mu.Unlock()
 
 	StopProcessGroup(h.cmd, h.done, 5*time.Second)
@@ -189,7 +221,7 @@ func (h *agyHandle) Wait() (RunResult, error) {
 	return res, nil
 }
 
-func (h *agyHandle) run(stdout, stderr io.Reader) {
+func (h *agyHandle) run(stdout, stderr io.ReadCloser) {
 	defer close(h.done)
 	defer func() {
 		if h.logFile != nil {
@@ -209,23 +241,32 @@ func (h *agyHandle) run(stdout, stderr io.Reader) {
 		})
 	}()
 
-	readErr := ReadLines(stdout, func(line []byte) {
-		if h.logFile != nil {
-			_, _ = h.logFile.Write(line)
-			_, _ = h.logFile.Write([]byte{'\n'})
-		}
-		h.handleLine(line)
-	})
+	// Monitor stdout reading in a goroutine so Wait() cannot hang if an orphaned
+	// background child keeps stdout open after the leader exits.
+	stdoutDone := make(chan error, 1)
+	go func() {
+		stdoutDone <- ReadLines(stdout, func(line []byte) {
+			if h.logFile != nil {
+				_, _ = h.logFile.Write(line)
+				_, _ = h.logFile.Write([]byte{'\n'})
+			}
+			h.handleLine(line)
+		})
+	}()
+
+	// Wait for stdout EOF first (normal path); if process is stopped, StopProcessGroup kills the group.
+	readErr := <-stdoutDone
 
 	h.mu.Lock()
-	if !h.stdinClosed {
-		h.stdinClosed = true
-		_ = h.stdin.Close()
-	}
+	h.closeStdinLocked()
 	h.mu.Unlock()
 
-	<-stderrDone
 	cmdErr := h.cmd.Wait()
+	// Kill any lingering children in the process group that may still hold stderr open.
+	SignalProcessGroup(h.cmd, syscall.SIGKILL)
+	_ = stdout.Close()
+	_ = stderr.Close()
+	<-stderrDone
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -244,33 +285,41 @@ func (h *agyHandle) run(stdout, stderr io.Reader) {
 		} else {
 			h.waitErr = fmt.Errorf("agy exited: %w", cmdErr)
 		}
+		return
 	}
+	if !h.sawResult {
+		h.waitErr = errors.New("agy exited without emitting a result event")
+		return
+	}
+	if h.pendingTurns > 0 {
+		h.waitErr = fmt.Errorf("agy exited with %d unfinished turn(s)", h.pendingTurns)
+	}
+}
+
+type agyToolInfo struct {
+	Name       string          `json:"name"`
+	Parameters json.RawMessage `json:"parameters"`
+	Output     json.RawMessage `json:"output"`
+	Error      json.RawMessage `json:"error"`
+}
+
+type agyStepFields struct {
+	StepIndex  int          `json:"step_index"`
+	StepType   string       `json:"step_type"`
+	State      string       `json:"state"`
+	TextDelta  string       `json:"text_delta"`
+	ToolName   string       `json:"tool_name"`
+	ToolCallID string       `json:"tool_call_id"`
+	ToolInfo   *agyToolInfo `json:"tool_info"`
+	Thinking   string       `json:"thinking"`
 }
 
 type agyStreamEvent struct {
 	Event          string `json:"event"`
 	ConversationID string `json:"conversation_id"`
-	StepIndex      int    `json:"step_index"`
-	StepType       string `json:"step_type"`
-	Status         string `json:"status"`
-	StepUpdate     *struct {
-		StepIndex  int             `json:"step_index"`
-		StepType   string          `json:"step_type"`
-		Status     string          `json:"status"`
-		ToolName   string          `json:"tool_name"`
-		ToolCallID string          `json:"tool_call_id"`
-		Input      json.RawMessage `json:"input"`
-		Args       json.RawMessage `json:"args"`
-		Parameter  string          `json:"parameter"`
-		Output     string          `json:"output"`
-		Result     string          `json:"result"`
-		Text       string          `json:"text"`
-		Content    string          `json:"content"`
-		Response   string          `json:"response"`
-		Thinking   string          `json:"thinking"`
-		Error      string          `json:"error"`
-	} `json:"step_update"`
-	Result *struct {
+	agyStepFields
+	StepUpdate *agyStepFields `json:"step_update"`
+	Result     *struct {
 		ConversationID string `json:"conversation_id"`
 		Status         string `json:"status"`
 		Response       string `json:"response"`
@@ -295,9 +344,14 @@ func (h *agyHandle) handleLine(line []byte) {
 	case "init":
 		// ConversationID already captured above.
 	case "step_update":
-		h.handleStepUpdate(ev)
+		su := ev.agyStepFields
+		if ev.StepUpdate != nil {
+			su = *ev.StepUpdate
+		}
+		h.handleStepUpdate(su)
 	case "result":
 		h.mu.Lock()
+		h.sawResult = true
 		if ev.Result != nil {
 			if ev.Result.ConversationID != "" {
 				h.sessionID = ev.Result.ConversationID
@@ -305,60 +359,72 @@ func (h *agyHandle) handleLine(line []byte) {
 			if ev.Result.Response != "" {
 				h.finalText = ev.Result.Response
 			}
-			if ev.Result.FinishedReason == "interrupted" {
+			status := strings.ToUpper(strings.TrimSpace(ev.Result.Status))
+			switch {
+			case status == "INTERRUPTED" || strings.EqualFold(ev.Result.FinishedReason, "interrupted"):
 				h.interrupted = true
-			} else if strings.EqualFold(ev.Result.Status, "ERROR") && ev.Result.Error != "" {
-				h.lastErr = ev.Result.Error
-			} else {
+			case status == "SUCCESS":
 				h.lastErr = ""
+			default:
+				if ev.Result.Error != "" {
+					h.lastErr = ev.Result.Error
+				} else if ev.Result.FinishedReason != "" {
+					h.lastErr = fmt.Sprintf("agy finished with status %q (%s)", status, ev.Result.FinishedReason)
+				} else {
+					h.lastErr = fmt.Sprintf("agy finished with non-success status %q", status)
+				}
 			}
+		} else {
+			h.lastErr = "agy emitted empty result payload"
 		}
 		h.pendingTurns--
 		// Close stdin under the same mutex as Steer when all queued turns finish,
 		// then keep reading stdout until EOF.
-		if h.pendingTurns <= 0 && !h.stdinClosed {
-			h.stdinClosed = true
-			_ = h.stdin.Close()
+		if h.pendingTurns <= 0 {
+			h.closeStdinLocked()
 		}
 		h.mu.Unlock()
 	}
 }
 
-func (h *agyHandle) handleStepUpdate(ev agyStreamEvent) {
-	if h.emit == nil || ev.StepUpdate == nil {
+func (h *agyHandle) handleStepUpdate(su agyStepFields) {
+	if h.emit == nil {
 		return
 	}
-	su := ev.StepUpdate
-	stepType := strings.ToLower(su.StepType)
-	if stepType == "" {
-		stepType = strings.ToLower(ev.StepType)
-	}
-	status := strings.ToLower(su.Status)
-	if status == "" {
-		status = strings.ToLower(ev.Status)
-	}
+	state := strings.ToUpper(strings.TrimSpace(su.State))
+	stepType := strings.ToLower(strings.TrimSpace(su.StepType))
 
 	if su.Thinking != "" {
 		h.emit(NormalizedEvent{Kind: EventThought, Body: su.Thinking})
 	}
-	if su.ToolName != "" {
+
+	toolName := su.ToolName
+	if toolName == "" && su.ToolInfo != nil {
+		toolName = su.ToolInfo.Name
+	}
+	if toolName != "" || su.ToolInfo != nil || stepType == "tool" {
+		if toolName == "" {
+			toolName = "tool"
+		}
 		callID := su.ToolCallID
 		if callID == "" {
-			callID = fmt.Sprintf("step-%d-%s", su.StepIndex, su.ToolName)
+			callID = fmt.Sprintf("step-%d-%s", su.StepIndex, toolName)
 		}
-		param := su.Parameter
-		if param == "" && len(su.Input) > 0 {
-			param = string(su.Input)
+		var param, output string
+		if su.ToolInfo != nil {
+			param = rawJSONSummary(su.ToolInfo.Parameters)
+			output = rawJSONSummary(su.ToolInfo.Output)
+			if output == "" {
+				output = extractToolError(su.ToolInfo.Error)
+			}
 		}
-		if param == "" && len(su.Args) > 0 {
-			param = string(su.Args)
-		}
-		isDone := status == "done" || status == "completed" || status == "error" || status == "failed" || su.Output != "" || su.Result != "" || su.Error != ""
+		isDone := state == "DONE" || state == "COMPLETED" || state == "ERROR" || state == "FAILED"
+
 		h.mu.Lock()
 		_, alreadyStarted := h.startedTools[callID]
 		alreadyFinished := h.finishedTools[callID]
 		if !alreadyStarted {
-			h.startedTools[callID] = su.ToolName
+			h.startedTools[callID] = toolName
 		}
 		if isDone {
 			h.finishedTools[callID] = true
@@ -368,38 +434,83 @@ func (h *agyHandle) handleStepUpdate(ev agyStreamEvent) {
 		if !alreadyStarted {
 			h.emit(NormalizedEvent{
 				Kind:       EventActionStart,
-				ToolName:   su.ToolName,
+				ToolName:   toolName,
 				ToolCallID: callID,
 				Parameter:  Truncate(param, DefaultOutputLimit),
 			})
 		}
 		if isDone && !alreadyFinished {
-			out := su.Output
-			if out == "" {
-				out = su.Result
-			}
-			if out == "" {
-				out = su.Error
-			}
 			h.emit(NormalizedEvent{
 				Kind:       EventActionEnd,
-				ToolName:   su.ToolName,
+				ToolName:   toolName,
 				ToolCallID: callID,
 				Parameter:  Truncate(param, DefaultOutputLimit),
-				Body:       Truncate(out, DefaultOutputLimit),
+				Body:       Truncate(output, DefaultOutputLimit),
 			})
 		}
 		return
 	}
 
-	text := su.Response
-	if text == "" {
-		text = su.Text
+	if su.TextDelta != "" || state == "DONE" {
+		h.mu.Lock()
+		sb, ok := h.stepText[su.StepIndex]
+		if !ok && su.TextDelta != "" {
+			sb = &strings.Builder{}
+			h.stepText[su.StepIndex] = sb
+		}
+		if sb != nil && su.TextDelta != "" {
+			sb.WriteString(su.TextDelta)
+		}
+		var completed string
+		if state == "DONE" && sb != nil {
+			completed = strings.TrimSpace(sb.String())
+			delete(h.stepText, su.StepIndex)
+		}
+		h.mu.Unlock()
+
+		if completed != "" {
+			if strings.Contains(stepType, "think") {
+				h.emit(NormalizedEvent{Kind: EventThought, Body: completed})
+			} else {
+				h.emit(NormalizedEvent{Kind: EventText, Body: completed})
+			}
+		}
 	}
-	if text == "" {
-		text = su.Content
+}
+
+func rawJSONSummary(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
 	}
-	if text != "" && (status == "" || status == "done" || status == "completed" || strings.Contains(stepType, "response") || strings.Contains(stepType, "text")) {
-		h.emit(NormalizedEvent{Kind: EventText, Body: text})
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
 	}
+	return trimmed
+}
+
+func extractToolError(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	var obj struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil && (obj.Message != "" || obj.Type != "") {
+		if obj.Type != "" && obj.Message != "" {
+			return obj.Type + ": " + obj.Message
+		}
+		if obj.Message != "" {
+			return obj.Message
+		}
+		return obj.Type
+	}
+	return trimmed
 }

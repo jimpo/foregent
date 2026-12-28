@@ -4,11 +4,15 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/jimpo/foregent/internal/linear"
 )
 
-const maxQueuedActivities = 64
+const (
+	maxQueuedActivities = 64
+	maxPostAttempts     = 4
+)
 
 type activityItem struct {
 	input     linear.ActivityInput
@@ -24,10 +28,13 @@ type ActivityPoster interface {
 
 // SessionStreamer serializes createAgentActivity calls per Linear Session so
 // tool completions never overtake tool starts, while remaining non-blocking to
-// callers (coalescing queued ephemeral updates when Linear is slow).
+// callers (coalescing queued ephemeral updates when Linear is slow and retrying
+// transient 429/5xx/network errors). All callbacks run strictly on the drain
+// goroutine, never synchronously inside Enqueue.
 type SessionStreamer struct {
-	poster ActivityPoster
-	logger *slog.Logger
+	poster       ActivityPoster
+	logger       *slog.Logger
+	retryBackoff time.Duration
 
 	mu     sync.Mutex
 	queues map[string]*sessionQueue
@@ -35,8 +42,8 @@ type SessionStreamer struct {
 
 type sessionQueue struct {
 	mu      sync.Mutex
-	cond    *sync.Cond
 	items   []activityItem
+	dropped []func()
 	running bool
 }
 
@@ -46,9 +53,10 @@ func NewSessionStreamer(poster ActivityPoster, logger *slog.Logger) *SessionStre
 		logger = slog.Default()
 	}
 	return &SessionStreamer{
-		poster: poster,
-		logger: logger,
-		queues: make(map[string]*sessionQueue),
+		poster:       poster,
+		logger:       logger,
+		retryBackoff: 200 * time.Millisecond,
+		queues:       make(map[string]*sessionQueue),
 	}
 }
 
@@ -58,29 +66,23 @@ func (s *SessionStreamer) queueFor(sessionID string) *sessionQueue {
 	q, ok := s.queues[sessionID]
 	if !ok {
 		q = &sessionQueue{}
-		q.cond = sync.NewCond(&q.mu)
 		s.queues[sessionID] = q
 	}
 	return q
 }
 
-// Enqueue appends an activity for sessionID without blocking the caller.
-// If the queue is full and the item (or an older queued item) is ephemeral,
-// older ephemeral items are coalesced/dropped (still invoking their onDone ack)
-// so durable responses, errors, and final actions are never lost.
+// Enqueue appends an activity for sessionID without blocking or running any
+// callbacks synchronously on the caller's goroutine.
 func (s *SessionStreamer) Enqueue(in linear.ActivityInput, onDone func()) {
 	ephemeral := in.Ephemeral != nil && *in.Ephemeral
 	q := s.queueFor(in.AgentSessionID)
 
-	var droppedCallbacks []func()
-
 	q.mu.Lock()
 	if ephemeral && len(q.items) > 0 {
-		// Coalesce consecutive trailing ephemeral thoughts/actions if Linear is backlogged.
 		last := q.items[len(q.items)-1]
 		if last.ephemeral && last.flushCh == nil && len(q.items) >= 4 {
 			if last.onDone != nil {
-				droppedCallbacks = append(droppedCallbacks, last.onDone)
+				q.dropped = append(q.dropped, last.onDone)
 			}
 			q.items[len(q.items)-1] = activityItem{input: in, ephemeral: true, onDone: onDone}
 		} else {
@@ -88,11 +90,10 @@ func (s *SessionStreamer) Enqueue(in linear.ActivityInput, onDone func()) {
 		}
 	} else {
 		if len(q.items) >= maxQueuedActivities {
-			// Drop oldest ephemeral item to make room for a durable activity.
 			for i, it := range q.items {
 				if it.ephemeral && it.flushCh == nil {
 					if it.onDone != nil {
-						droppedCallbacks = append(droppedCallbacks, it.onDone)
+						q.dropped = append(q.dropped, it.onDone)
 					}
 					q.items = append(q.items[:i], q.items[i+1:]...)
 					break
@@ -105,12 +106,7 @@ func (s *SessionStreamer) Enqueue(in linear.ActivityInput, onDone func()) {
 		q.running = true
 		go s.drain(in.AgentSessionID, q)
 	}
-	q.cond.Signal()
 	q.mu.Unlock()
-
-	for _, cb := range droppedCallbacks {
-		cb()
-	}
 }
 
 // Flush blocks until all currently queued activities for sessionID finish posting
@@ -125,12 +121,15 @@ func (s *SessionStreamer) Flush(ctx context.Context, sessionID string) {
 
 	done := make(chan struct{})
 	q.mu.Lock()
-	if !q.running && len(q.items) == 0 {
+	if !q.running && len(q.items) == 0 && len(q.dropped) == 0 {
 		q.mu.Unlock()
 		return
 	}
 	q.items = append(q.items, activityItem{flushCh: done})
-	q.cond.Signal()
+	if !q.running {
+		q.running = true
+		go s.drain(sessionID, q)
+	}
 	q.mu.Unlock()
 
 	select {
@@ -142,14 +141,30 @@ func (s *SessionStreamer) Flush(ctx context.Context, sessionID string) {
 func (s *SessionStreamer) drain(sessionID string, q *sessionQueue) {
 	for {
 		q.mu.Lock()
-		if len(q.items) == 0 {
+		var dropped []func()
+		if len(q.dropped) > 0 {
+			dropped = q.dropped
+			q.dropped = nil
+		}
+		var item activityItem
+		hasItem := false
+		if len(q.items) > 0 {
+			item = q.items[0]
+			q.items = q.items[1:]
+			hasItem = true
+		} else if len(dropped) == 0 {
 			q.running = false
 			q.mu.Unlock()
 			return
 		}
-		item := q.items[0]
-		q.items = q.items[1:]
 		q.mu.Unlock()
+
+		for _, cb := range dropped {
+			cb()
+		}
+		if !hasItem {
+			continue
+		}
 
 		if item.flushCh != nil {
 			close(item.flushCh)
@@ -157,13 +172,32 @@ func (s *SessionStreamer) drain(sessionID string, q *sessionQueue) {
 		}
 
 		if s.poster != nil {
-			if _, err := s.poster.CreateAgentActivity(context.Background(), item.input); err != nil {
-				s.logger.Warn("createAgentActivity failed", "session", sessionID, "err", err)
-			}
+			s.postWithRetry(sessionID, item.input)
 		}
 		if item.onDone != nil {
 			item.onDone()
 		}
+	}
+}
+
+func (s *SessionStreamer) postWithRetry(sessionID string, input linear.ActivityInput) {
+	delay := s.retryBackoff
+	if delay <= 0 {
+		delay = 200 * time.Millisecond
+	}
+	for attempt := 1; attempt <= maxPostAttempts; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_, err := s.poster.CreateAgentActivity(ctx, input)
+		cancel()
+		if err == nil {
+			return
+		}
+		if !linear.IsRetryable(err) || attempt == maxPostAttempts {
+			s.logger.Warn("createAgentActivity failed", "session", sessionID, "attempt", attempt, "err", err)
+			return
+		}
+		time.Sleep(delay)
+		delay *= 3
 	}
 }
 

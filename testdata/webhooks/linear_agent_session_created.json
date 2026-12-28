@@ -1,0 +1,46 @@
+{
+  "type": "AgentSessionEvent",
+  "action": "created",
+  "organizationId": "org-example",
+  "webhookTimestamp": 1735420800000,
+  "actor": {
+    "id": "user-human-1",
+    "name": "Jim",
+    "type": "user"
+  },
+  "agentSession": {
+    "id": "session-example-1",
+    "issueId": "issue-uuid-42",
+    "issue": {
+      "id": "issue-uuid-42",
+      "identifier": "JIM-42",
+      "title": "Add streaming telemetry",
+      "description": "Wire up streaming telemetry for the worker.\n\n[repo=foregent] [harness=agy]",
+      "url": "https://linear.app/jimpo/issue/JIM-42",
+      "branchName": "jim/jim-42-add-streaming-telemetry",
+      "state": {
+        "id": "state-backlog",
+        "name": "Backlog",
+        "type": "backlog"
+      },
+      "team": {
+        "id": "team-jim",
+        "key": "JIM"
+      }
+    },
+    "comment": {
+      "id": "comment-1",
+      "body": "This thread is for an agent session",
+      "user": {
+        "id": "user-human-1",
+        "name": "Jim"
+      }
+    }
+  },
+  "guidance": [
+    {
+      "id": "guidance-1",
+      "body": "Keep changes small and well tested."
+    }
+  ]
+}

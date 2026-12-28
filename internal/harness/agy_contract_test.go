@@ -48,6 +48,24 @@ func TestAgyContract_StartToolAndResume(t *testing.T) {
 		t.Fatalf("FinalText = %q, want FOREGENT_OK_42", res.FinalText)
 	}
 
+	mu.Lock()
+	var sawActionEnd, sawText bool
+	for _, ev := range events {
+		if ev.Kind == EventActionEnd {
+			sawActionEnd = true
+		}
+		if ev.Kind == EventText {
+			sawText = true
+		}
+	}
+	mu.Unlock()
+	if !sawActionEnd {
+		t.Fatalf("expected at least one action_end event, got %+v", events)
+	}
+	if !sawText && res.FinalText == "" {
+		t.Fatalf("expected text or final response, got %+v", events)
+	}
+
 	// Resume conversation and verify memory.
 	h2, err := NewAgy("agy").Start(ctx, RunRequest{
 		WorkDir:         tmp,

@@ -115,15 +115,22 @@ func TestSessionStoreStaleActiveTurnConversion(t *testing.T) {
 	}
 
 	// Simulate Worker restart.
-	store2, stale2, err := LoadSessionStore(path)
+	store2, unacked, err := LoadSessionStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stale2) != 1 || stale2[0].ActiveTurnID != "turn-crash" {
-		t.Fatalf("expected 1 stale active turn, got %+v", stale2)
+	if len(unacked) != 1 || unacked[0].TurnID != "turn-crash" || unacked[0].Status != protocol.StatusFailed {
+		t.Fatalf("expected 1 failed unacked turn_done, got %+v", unacked)
 	}
 	sess, ok := store2.Get("sess-1")
 	if !ok || sess.ActiveTurnID != "" {
 		t.Fatalf("expected ActiveTurnID cleared on disk, got %+v", sess)
+	}
+	if err := store2.AckTurnDone("turn-crash", 1); err != nil {
+		t.Fatal(err)
+	}
+	_, unackedAfter, err := LoadSessionStore(path)
+	if err != nil || len(unackedAfter) != 0 {
+		t.Fatalf("expected acked turn_done removed from disk, got %+v err=%v", unackedAfter, err)
 	}
 }

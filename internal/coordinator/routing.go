@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -92,9 +93,10 @@ func ResolveRepo(cfg *config.Config, existingRepo string, issue *linear.Issue, t
 	return config.RepoConfig{}, "", false
 }
 
-// MatchRepoSelection statelessly matches a user's elicitation reply against configured Repo names or GitHub slugs.
+// MatchRepoSelection statelessly matches a user's elicitation reply ONLY against
+// an exact Repo name, exact GitHub slug, or exact "name (owner/repo)" format.
 func MatchRepoSelection(cfg *config.Config, reply string) (config.RepoConfig, bool) {
-	trimmed := strings.TrimSpace(reply)
+	trimmed := strings.TrimSpace(strings.Trim(reply, "`"))
 	if trimmed == "" {
 		return config.RepoConfig{}, false
 	}
@@ -104,9 +106,8 @@ func MatchRepoSelection(cfg *config.Config, reply string) (config.RepoConfig, bo
 	if r, ok := cfg.RepoByGitHub(trimmed); ok {
 		return r, true
 	}
-	// Handle formatted options like "foregent (jimpo/foregent)".
-	if idx := strings.IndexByte(trimmed, ' '); idx > 0 {
-		if r, ok := findRepoByName(cfg, trimmed[:idx]); ok {
+	for name, r := range cfg.Repos {
+		if strings.EqualFold(trimmed, fmt.Sprintf("%s (%s)", name, r.GitHub)) {
 			return r, true
 		}
 	}
