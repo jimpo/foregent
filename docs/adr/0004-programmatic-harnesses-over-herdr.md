@@ -8,6 +8,6 @@ Workers drive `agy`, `claude`, `codex`, and `pi` programmatically via their stru
 
 ## Consequences
 
-- Workers stream normalized tool starts/completions, thoughts, final responses, and errors directly to Linear's `AgentActivity` timeline, and support mid-turn steering and clean `stop` interruption across all four Harnesses.
+- Workers stream normalized tool starts/completions, thoughts, final responses, and errors directly to Linear's `AgentActivity` timeline, and support follow-up steering (mid-Turn for `codex`/`pi`; queued at sub-turn boundary for `agy`/`claude` `stream-json`) and clean `stop` interruption across all four Harnesses.
 - Idle Sessions exit their Harness process and resume their Harness Thread from disk on the next event, removing RAM pressure for parked PRs and aligning cleanly with future ephemeral Kubernetes workers (e.g., Agent Substrate).
 - Operators observe live progress in Linear (and via Coordinator status / Worker JSONL logs) rather than attaching to interactive terminal panes.
