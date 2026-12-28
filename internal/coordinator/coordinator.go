@@ -267,6 +267,42 @@ func New(opts Options) *Coordinator {
 	return c
 }
 
+// SetGitHubHandler attaches the POST /webhooks/github handler.
+func (c *Coordinator) SetGitHubHandler(h http.Handler) {
+	c.mu.Lock()
+	c.githubHandler = h
+	c.mu.Unlock()
+}
+
+// RecordGitHubWebhook updates the last authentic GitHub webhook timestamp for /api/status.
+func (c *Coordinator) RecordGitHubWebhook() {
+	c.mu.Lock()
+	c.lastGitHubWebhook = time.Now().UTC()
+	c.mu.Unlock()
+}
+
+// ActiveIssueKeysForRepo returns tracked Issue keys in repoGitHub whose Repo uses
+// mergePolicy (when non-empty).
+func (c *Coordinator) ActiveIssueKeysForRepo(repoGitHub, mergePolicy string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var keys []string
+	for key, is := range c.issues {
+		if is.repoName == "" || is.cleanupPending {
+			continue
+		}
+		repo, ok := c.cfg.Repos[is.repoName]
+		if !ok || !strings.EqualFold(repo.GitHub, repoGitHub) {
+			continue
+		}
+		if mergePolicy != "" && repo.MergePolicy != mergePolicy {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	return keys
+}
+
 // EnqueueDebouncedWake adds a wake event to an Issue's debouncer if tracked.
 func (c *Coordinator) EnqueueDebouncedWake(issueKey string, ev WakeEvent) bool {
 	c.mu.Lock()
@@ -1282,10 +1318,29 @@ func (c *Coordinator) handleIssueUpdate(p *linear.WebhookPayload) {
 	isAppActor := viewerID != "" && p.ActorID() == viewerID
 
 	// 1. Terminal state transition (NEVER filtered for own-actor — direct-push sets Done).
-	if _, stateChanged := p.UpdatedFrom["stateId"]; stateChanged && whIssue.State != nil && linear.IsTerminalState(whIssue.State.Type) {
-		c.initiateCleanup(whIssue.Identifier, isAppActor)
-		c.maybeWakeParentOnChildTerminal(whIssue)
-		return
+	if _, stateChanged := p.UpdatedFrom["stateId"]; stateChanged {
+		stateType := ""
+		var hydrated *linear.Issue
+		if whIssue.State != nil {
+			stateType = whIssue.State.Type
+		} else if c.linear != nil {
+			c.mu.Lock()
+			_, tracked := c.issues[whIssue.Identifier]
+			c.mu.Unlock()
+			if tracked || whIssue.ParentID != "" {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				if full, ferr := c.linear.FetchIssue(ctx, whIssue.ID); ferr == nil {
+					hydrated = full
+					stateType = full.State.Type
+				}
+				cancel()
+			}
+		}
+		if linear.IsTerminalState(stateType) {
+			c.initiateCleanup(whIssue.Identifier, isAppActor)
+			c.maybeWakeParentOnChildTerminal(whIssue, hydrated)
+			return
+		}
 	}
 
 	// 2. Title or description edits (ignore own-actor edits to prevent self-wake loops).
@@ -1316,34 +1371,36 @@ func (c *Coordinator) handleIssueUpdate(p *linear.WebhookPayload) {
 	}
 }
 
-func (c *Coordinator) maybeWakeParentOnChildTerminal(child *linear.WebhookIssue) {
-	if child.ParentID == "" && c.linear == nil {
+func (c *Coordinator) maybeWakeParentOnChildTerminal(child *linear.WebhookIssue, full *linear.Issue) {
+	if child.ParentID == "" && c.linear == nil && full == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
 	var parentKey, stateName, prURL string
 	if child.State != nil {
 		stateName = child.State.Name
 	}
-	if c.linear != nil {
+	if full == nil && c.linear != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		lookup := child.ID
 		if lookup == "" {
 			lookup = child.Identifier
 		}
-		if full, err := c.linear.FetchIssue(ctx, lookup); err == nil {
-			if full.Parent != nil {
-				parentKey = full.Parent.Identifier
-			}
-			if full.State.Name != "" {
-				stateName = full.State.Name
-			}
-			for _, att := range full.Attachments {
-				if strings.Contains(att.URL, "/pull/") {
-					prURL = att.URL
-					break
-				}
+		if fetched, err := c.linear.FetchIssue(ctx, lookup); err == nil {
+			full = fetched
+		}
+		cancel()
+	}
+	if full != nil {
+		if full.Parent != nil {
+			parentKey = full.Parent.Identifier
+		}
+		if full.State.Name != "" {
+			stateName = full.State.Name
+		}
+		for _, att := range full.Attachments {
+			if strings.Contains(att.URL, "/pull/") {
+				prURL = att.URL
+				break
 			}
 		}
 	}

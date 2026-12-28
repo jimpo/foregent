@@ -16,6 +16,7 @@ import (
 
 	"github.com/jimpo/foregent/internal/config"
 	"github.com/jimpo/foregent/internal/coordinator"
+	"github.com/jimpo/foregent/internal/github"
 	"github.com/jimpo/foregent/internal/harness"
 	"github.com/jimpo/foregent/internal/linear"
 	"github.com/jimpo/foregent/internal/sim"
@@ -112,6 +113,9 @@ worker_tags = ["sim"]
 		DebounceDelay:       100 * time.Millisecond,
 		Logger:              logger,
 	})
+	ghClient := github.NewClient(s.URL(), "sim-gh-token", nil)
+	ghClient.MergeabilityWait = 20 * time.Millisecond
+	coord.SetGitHubHandler(github.NewWebhookHandler(cfg, "sim-gh-secret", ghClient, coord, logger))
 	srv := httptest.NewServer(coord.Handler())
 	s.CoordinatorURL = srv.URL
 	defer func() {
@@ -144,7 +148,7 @@ worker_tags = ["sim"]
 	go func() { _ = wk.Run(ctx) }()
 
 	fmt.Printf("Foregent Sim ready (harness=%s, repo=%s, coordinator=%s)\n", *harnessName, bare, srv.URL)
-	fmt.Println("Commands: create <title> | delegate <KEY> | mention <KEY> <msg> | reply <SESS> <msg> | stop <SESS> | wait <SESS> | activities <SESS> | state <KEY> <done|canceled> [app|human] | status | quit")
+	fmt.Println("Commands: create <title> | delegate <KEY> | mention <KEY> <msg> | reply <SESS> <msg> | stop <SESS> | wait <SESS> | activities <SESS> | state <KEY> <done|canceled> [app|human] | gh <review|ci-fail|push-main> <KEY> [msg] | status | quit")
 
 	scanner := bufio.NewScanner(os.Stdin)
 	for {
@@ -249,6 +253,55 @@ worker_tags = ["sim"]
 				actor = s.AppUserID
 			}
 			if err := s.UpdateIssueState(fields[1], fields[2], actor); err != nil {
+				fmt.Printf("error: %v\n", err)
+			}
+		case "gh":
+			if len(fields) < 3 {
+				fmt.Println("usage: gh <review|ci-fail|push-main> <KEY> [msg]")
+				continue
+			}
+			sub, key := fields[1], fields[2]
+			branch := "agent/" + strings.ToLower(key)
+			switch sub {
+			case "review":
+				msg := "Please address this review."
+				if len(fields) >= 4 {
+					msg = strings.Join(fields[3:], " ")
+				}
+				err = s.SendGitHubWebhook("pull_request_review", map[string]any{
+					"action":     "submitted",
+					"repository": map[string]any{"full_name": "sim/demo"},
+					"sender":     map[string]any{"login": "reviewer", "type": "User"},
+					"review":     map[string]any{"state": "changes_requested", "body": msg, "author_association": "OWNER"},
+					"pull_request": map[string]any{
+						"number": 1, "html_url": "https://github.com/sim/demo/pull/1",
+						"head": map[string]any{"ref": branch, "repo": map[string]any{"full_name": "sim/demo"}},
+					},
+				})
+			case "ci-fail":
+				err = s.SendGitHubWebhook("workflow_run", map[string]any{
+					"action":     "completed",
+					"repository": map[string]any{"full_name": "sim/demo"},
+					"sender":     map[string]any{"login": "foregent-bot", "type": "Bot"},
+					"workflow_run": map[string]any{
+						"name": "CI", "conclusion": "failure", "head_branch": branch, "head_sha": "abc123",
+						"html_url":        "https://github.com/sim/demo/actions/runs/1",
+						"head_repository": map[string]any{"full_name": "sim/demo"},
+					},
+				})
+			case "push-main":
+				s.AddPR("sim/demo", sim.SimPR{Number: 1, HeadRef: branch, HeadRepo: "sim/demo", BaseRef: "main", Mergeable: "CONFLICTING", MergeStateStatus: "DIRTY"})
+				err = s.SendGitHubWebhook("push", map[string]any{
+					"ref":        "refs/heads/main",
+					"repository": map[string]any{"full_name": "sim/demo"},
+					"sender":     map[string]any{"login": "maintainer", "type": "User"},
+					"commits":    []map[string]any{{"message": "Advance main"}},
+				})
+			default:
+				fmt.Printf("unknown gh subcommand %q\n", sub)
+				continue
+			}
+			if err != nil {
 				fmt.Printf("error: %v\n", err)
 			}
 		case "status":

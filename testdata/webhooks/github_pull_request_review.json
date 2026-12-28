@@ -1,0 +1,40 @@
+{
+  "action": "submitted",
+  "repository": {
+    "full_name": "jimpo/foregent"
+  },
+  "sender": {
+    "login": "jimpo",
+    "type": "User"
+  },
+  "review": {
+    "state": "changes_requested",
+    "body": "Please handle empty input before pushing.",
+    "html_url": "https://github.com/jimpo/foregent/pull/9#pullrequestreview-1",
+    "author_association": "OWNER",
+    "user": {
+      "login": "jimpo",
+      "type": "User"
+    }
+  },
+  "pull_request": {
+    "number": 9,
+    "title": "Add GitHub webhook handler",
+    "html_url": "https://github.com/jimpo/foregent/pull/9",
+    "merged": false,
+    "head": {
+      "ref": "jim/jim-42-github-webhooks",
+      "sha": "abc1234",
+      "repo": {
+        "full_name": "jimpo/foregent"
+      }
+    },
+    "base": {
+      "ref": "main"
+    },
+    "user": {
+      "login": "foregent-bot",
+      "type": "User"
+    }
+  }
+}

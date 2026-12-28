@@ -15,6 +15,7 @@ import (
 
 	"github.com/jimpo/foregent/internal/config"
 	"github.com/jimpo/foregent/internal/coordinator"
+	"github.com/jimpo/foregent/internal/github"
 	"github.com/jimpo/foregent/internal/harness"
 	"github.com/jimpo/foregent/internal/linear"
 	"github.com/jimpo/foregent/internal/worker"
@@ -87,6 +88,11 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 		StatusToken:         os.Getenv("STATUS_TOKEN"),
 		Logger:              logger,
 	})
+
+	if ghSecret := os.Getenv("GITHUB_WEBHOOK_SECRET"); ghSecret != "" {
+		ghClient := github.NewClient(os.Getenv("GITHUB_API_URL"), os.Getenv("GITHUB_TOKEN"), nil)
+		coord.SetGitHubHandler(github.NewWebhookHandler(cfg, ghSecret, ghClient, coord, logger))
+	}
 
 	srv := &http.Server{
 		Addr:              *listenAddr,

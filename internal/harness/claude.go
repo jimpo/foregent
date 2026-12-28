@@ -154,8 +154,8 @@ func (h *claudeHandle) Wait() (RunResult, error) {
 	if h.lastErr != "" {
 		return res, errors.New(h.lastErr)
 	}
-	if !h.sawResult {
-		return res, errors.New("claude exited without emitting a result event")
+	if !h.sawResult || h.turnActive {
+		return res, errors.New("claude exited before completing the active turn")
 	}
 	return res, nil
 }

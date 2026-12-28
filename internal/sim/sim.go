@@ -716,6 +716,7 @@ func (s *Sim) handleGitHubGraphQL(w http.ResponseWriter, vars map[string]any) {
 		nodes = append(nodes, map[string]any{
 			"number":           pr.Number,
 			"headRefName":      pr.HeadRef,
+			"headRepository":   map[string]any{"nameWithOwner": pr.HeadRepo},
 			"mergeable":        mergeable,
 			"mergeStateStatus": mergeState,
 		})
