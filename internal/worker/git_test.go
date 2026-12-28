@@ -1,0 +1,129 @@
+package worker
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/jimpo/foregent/internal/protocol"
+)
+
+func initBareRepo(t *testing.T, dir string) string {
+	t.Helper()
+	bare := filepath.Join(dir, "remote.git")
+	seed := filepath.Join(dir, "seed")
+	runCmd(t, dir, "git", "init", "--bare", bare)
+	runCmd(t, dir, "git", "init", "-b", "main", seed)
+	runCmd(t, seed, "git", "config", "user.email", "test@foregent.dev")
+	runCmd(t, seed, "git", "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, seed, "git", "add", ".")
+	runCmd(t, seed, "git", "commit", "-m", "initial")
+	runCmd(t, seed, "git", "remote", "add", "origin", bare)
+	runCmd(t, seed, "git", "push", "-u", "origin", "main")
+	return bare
+}
+
+func runCmd(t *testing.T, dir string, name string, args ...string) {
+	t.Helper()
+	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%s %v failed: %v\n%s", name, args, err, out)
+	}
+}
+
+func TestGitManagerLifecycleAndFailedSetupRecovery(t *testing.T) {
+	tmp := t.TempDir()
+	bare := initBareRepo(t, tmp)
+	workRoot := filepath.Join(tmp, "workroot")
+
+	gm := NewGitManager(workRoot, "")
+	gm.RepoURLFunc = func(slug string) string { return bare }
+
+	// 1. Failing setup_cmd must remove the fresh worktree so next Turn retries.
+	specFail := protocol.RepoSpec{
+		Name:          "demo",
+		GitHub:        "jimpo/demo",
+		DefaultBranch: "main",
+		MergePolicy:   "pr",
+		SetupCmd:      "echo boom && exit 1",
+	}
+	if _, _, err := gm.EnsureWorktree(context.Background(), specFail, "JIM-1", "jim-1-feat", "main", false); err == nil {
+		t.Fatal("expected setup_cmd failure")
+	}
+	if _, err := os.Stat(gm.WorktreeDir("jimpo/demo", "JIM-1")); !os.IsNotExist(err) {
+		t.Fatal("expected failed fresh worktree to be removed")
+	}
+
+	// 2. Next attempt with working setup_cmd succeeds (even though local branch already existed!).
+	specOK := specFail
+	specOK.SetupCmd = "touch .setup-ran"
+	wt, fresh, err := gm.EnsureWorktree(context.Background(), specOK, "JIM-1", "jim-1-feat", "main", false)
+	if err != nil {
+		t.Fatalf("EnsureWorktree failed: %v", err)
+	}
+	if !fresh {
+		t.Fatal("expected fresh setup")
+	}
+	if _, err := os.Stat(filepath.Join(wt, ".setup-ran")); err != nil {
+		t.Fatalf("expected setup_cmd artifact: %v", err)
+	}
+
+	// 3. Reuse existing worktree when setupPreviouslyOK is true (no re-run of setup_cmd).
+	_ = os.Remove(filepath.Join(wt, ".setup-ran"))
+	wt2, fresh2, err := gm.EnsureWorktree(context.Background(), specOK, "JIM-1", "jim-1-feat", "main", true)
+	if err != nil || wt2 != wt || fresh2 {
+		t.Fatalf("expected reuse of existing worktree, got wt=%q fresh=%v err=%v", wt2, fresh2, err)
+	}
+
+	// 4. Cleanup removes worktree, runs teardown_cmd, and preserves local branch so recreation works.
+	marker := filepath.Join(tmp, "teardown-ran")
+	if err := gm.CleanupWorktree(context.Background(), "jimpo/demo", "JIM-1", "touch "+marker); err != nil {
+		t.Fatalf("CleanupWorktree failed: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("expected teardown_cmd to run")
+	}
+	if _, err := os.Stat(wt); !os.IsNotExist(err) {
+		t.Fatal("expected worktree directory to be removed")
+	}
+	// Recreating on the preserved local branch succeeds.
+	if _, _, err := gm.EnsureWorktree(context.Background(), specOK, "JIM-1", "jim-1-feat", "main", false); err != nil {
+		t.Fatalf("re-create worktree on preserved branch failed: %v", err)
+	}
+}
+
+func TestSessionStoreStaleActiveTurnConversion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	store, stale, err := LoadSessionStore(path)
+	if err != nil || len(stale) != 0 {
+		t.Fatalf("fresh load: stale=%v err=%v", stale, err)
+	}
+	if err := store.Upsert(protocol.SessionInfo{
+		LinearSessionID: "sess-1",
+		IssueKey:        "JIM-9",
+		Repo:            "demo",
+		Harness:         "agy",
+		ActiveTurnID:    "turn-crash",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Worker restart.
+	store2, stale2, err := LoadSessionStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stale2) != 1 || stale2[0].ActiveTurnID != "turn-crash" {
+		t.Fatalf("expected 1 stale active turn, got %+v", stale2)
+	}
+	sess, ok := store2.Get("sess-1")
+	if !ok || sess.ActiveTurnID != "" {
+		t.Fatalf("expected ActiveTurnID cleared on disk, got %+v", sess)
+	}
+}

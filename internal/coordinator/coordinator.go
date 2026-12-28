@@ -1,0 +1,1713 @@
+package coordinator
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/jimpo/foregent/internal/config"
+	"github.com/jimpo/foregent/internal/linear"
+	"github.com/jimpo/foregent/internal/protocol"
+)
+
+const (
+	defaultStartupGrace   = 60 * time.Second
+	defaultCleanupTimeout = 60 * time.Second
+	wsWriteTimeout        = 10 * time.Second
+	wsPingInterval        = 20 * time.Second
+	registerTimeout       = 15 * time.Second
+)
+
+// Options configures a Coordinator instance.
+type Options struct {
+	Config              *config.Config
+	LinearClient        *linear.Client
+	LinearWebhookSecret string
+	WorkerTokens        []string
+	StatusToken         string
+	StartupGrace        time.Duration
+	CleanupTimeout      time.Duration
+	DebounceDelay       time.Duration
+	Logger              *slog.Logger
+	GitHubHandler       http.Handler
+}
+
+// Coordinator is the stateless HTTP/WebSocket hub bridging Linear/GitHub webhooks
+// to connected Workers.
+type Coordinator struct {
+	cfg           *config.Config
+	linear        *linear.Client
+	linearSecret  string
+	workerTokens  map[string]struct{}
+	statusToken   string
+	startupGrace  time.Duration
+	cleanupWait   time.Duration
+	startedAt     time.Time
+	logger        *slog.Logger
+	deduper       *linear.Deduper
+	streamer      *SessionStreamer
+	debouncer     *IssueDebouncer
+	githubHandler http.Handler
+
+	genCounter atomic.Uint64
+
+	mu                sync.Mutex
+	workers           map[string]*connectedWorker
+	issues            map[string]*issueState   // issueKey -> state
+	sessionIndex      map[string]string        // linearSessionID -> issueKey
+	queued            []*queuedTurn            // wake-before-fork queue
+	pendingUnknown    map[string][]func()      // sessionID -> callbacks held during startup grace
+	pendingSteers     map[string]*pendingSteer // steerID -> steer info
+	pendingStops      map[string][]protocol.StopTurnFrame
+	dispatchedTurns   map[string]dispatchedTurn // turnID -> in-flight start_turn for reconnect resend
+	lastLinearWebhook time.Time
+	lastGitHubWebhook time.Time
+}
+
+type connectedWorker struct {
+	id                string
+	connGen           uint64
+	tags              map[string]struct{}
+	harnesses         map[string]struct{}
+	clonedRepos       map[string]struct{}
+	maxConcurrentRuns int
+	activeTurns       map[string]string // turnID -> issueKey
+	sendCh            chan []byte
+	cancel            context.CancelFunc
+	closed            bool
+}
+
+func (w *connectedWorker) enqueueLocked(frame any) bool {
+	if w == nil || w.closed {
+		return false
+	}
+	data, err := protocol.MarshalFrame(frame)
+	if err != nil {
+		return false
+	}
+	select {
+	case w.sendCh <- data:
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *connectedWorker) hasAllTags(required []string) bool {
+	for _, t := range required {
+		if _, ok := w.tags[t]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *connectedWorker) freeSlots() int {
+	return w.maxConcurrentRuns - len(w.activeTurns)
+}
+
+type issueState struct {
+	issueKey         string
+	issueID          string
+	repoName         string
+	branchName       string
+	baseBranch       string
+	ownerWorkerID    string
+	primarySessionID string
+	sessions         map[string]*sessionState
+	activeTurnID     string
+	activeSessionID  string
+	cleanupPending   bool
+	cleanupTimer     *time.Timer
+	gen              uint64
+}
+
+type sessionState struct {
+	linearSessionID  string
+	issueKey         string
+	harness          string
+	model            string
+	harnessSessionID string
+	delegated        bool
+	createdAt        time.Time
+	awaitingRepo     bool
+	cachedIssue      *linear.Issue
+	cachedGuidance   []linear.GuidanceItem
+	cachedTrigger    string
+}
+
+type queuedTurn struct {
+	linearSessionID string
+	issueKey        string
+	isInitial       bool
+	delegated       bool
+	prompt          string
+	repo            config.RepoConfig
+	branchName      string
+	baseBranch      string
+	harness         string
+	model           string
+	resumeSessionID string
+}
+
+type pendingSteer struct {
+	steerID         string
+	turnID          string
+	linearSessionID string
+	issueKey        string
+	message         string
+}
+
+type dispatchedTurn struct {
+	workerID string
+	frame    protocol.StartTurnFrame
+}
+
+// New constructs a Coordinator.
+func New(opts Options) *Coordinator {
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	if opts.StartupGrace <= 0 {
+		opts.StartupGrace = defaultStartupGrace
+	}
+	if opts.CleanupTimeout <= 0 {
+		opts.CleanupTimeout = defaultCleanupTimeout
+	}
+	debounceDelay := opts.DebounceDelay
+	if debounceDelay <= 0 && opts.Config != nil {
+		debounceDelay = time.Duration(opts.Config.DebounceSeconds) * time.Second
+	}
+
+	tokens := make(map[string]struct{}, len(opts.WorkerTokens))
+	for _, t := range opts.WorkerTokens {
+		if trimmed := strings.TrimSpace(t); trimmed != "" {
+			tokens[trimmed] = struct{}{}
+		}
+	}
+
+	c := &Coordinator{
+		cfg:             opts.Config,
+		linear:          opts.LinearClient,
+		linearSecret:    opts.LinearWebhookSecret,
+		workerTokens:    tokens,
+		statusToken:     opts.StatusToken,
+		startupGrace:    opts.StartupGrace,
+		cleanupWait:     opts.CleanupTimeout,
+		startedAt:       time.Now(),
+		logger:          opts.Logger,
+		deduper:         linear.NewDeduper(256),
+		streamer:        NewSessionStreamer(opts.LinearClient, opts.Logger),
+		githubHandler:   opts.GitHubHandler,
+		workers:         make(map[string]*connectedWorker),
+		issues:          make(map[string]*issueState),
+		sessionIndex:    make(map[string]string),
+		pendingUnknown:  make(map[string][]func()),
+		pendingSteers:   make(map[string]*pendingSteer),
+		pendingStops:    make(map[string][]protocol.StopTurnFrame),
+		dispatchedTurns: make(map[string]dispatchedTurn),
+	}
+	c.debouncer = NewIssueDebouncer(debounceDelay, c.deliverDebouncedWake)
+	return c
+}
+
+// SetGitHubHandler attaches the /webhooks/github handler (used in M3).
+func (c *Coordinator) SetGitHubHandler(h http.Handler) {
+	c.mu.Lock()
+	c.githubHandler = h
+	c.mu.Unlock()
+}
+
+// RecordGitHubWebhook updates the last authentic GitHub webhook timestamp for /api/status.
+func (c *Coordinator) RecordGitHubWebhook() {
+	c.mu.Lock()
+	c.lastGitHubWebhook = time.Now().UTC()
+	c.mu.Unlock()
+}
+
+// ActiveIssueKeysForRepo returns Issue keys currently tracked for repoGitHub
+// whose Repo uses mergePolicy (if non-empty). Used by M3 GitHub conflict checks.
+func (c *Coordinator) ActiveIssueKeysForRepo(repoGitHub, mergePolicy string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var keys []string
+	for key, is := range c.issues {
+		if is.repoName == "" {
+			continue
+		}
+		repo, ok := c.cfg.Repos[is.repoName]
+		if !ok || !strings.EqualFold(repo.GitHub, repoGitHub) {
+			continue
+		}
+		if mergePolicy != "" && repo.MergePolicy != mergePolicy {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+// EnqueueDebouncedWake adds a wake event to an Issue's 5-second debouncer if the Issue
+// is tracked by Foregent. Returns true if the Issue is known.
+func (c *Coordinator) EnqueueDebouncedWake(issueKey string, ev WakeEvent) bool {
+	c.mu.Lock()
+	_, ok := c.issues[issueKey]
+	c.mu.Unlock()
+	if !ok {
+		return false
+	}
+	c.debouncer.Add(issueKey, ev)
+	return true
+}
+
+// Close disconnects all active Worker WebSocket connections (used on graceful shutdown).
+func (c *Coordinator) Close() {
+	c.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(c.workers))
+	for _, wk := range c.workers {
+		wk.closed = true
+		if wk.cancel != nil {
+			cancels = append(cancels, wk.cancel)
+		}
+	}
+	c.workers = make(map[string]*connectedWorker)
+	c.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+// Handler returns the Coordinator's HTTP handler serving all routes.
+func (c *Coordinator) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", c.handleHealthz)
+	mux.HandleFunc("GET /api/status", c.handleStatus)
+	mux.HandleFunc("GET /ws/worker", c.handleWorkerWS)
+	mux.HandleFunc("POST /webhooks/linear", c.handleLinearWebhook)
+	mux.HandleFunc("POST /webhooks/github", c.handleGitHubWebhook)
+	return mux
+}
+
+func (c *Coordinator) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"status":"ok"}`))
+}
+
+func (c *Coordinator) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	h := c.githubHandler
+	c.mu.Unlock()
+	if h == nil {
+		http.Error(w, "github webhooks not configured", http.StatusServiceUnavailable)
+		return
+	}
+	h.ServeHTTP(w, r)
+}
+
+func (c *Coordinator) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if c.statusToken != "" {
+		if bearerToken(r.Header.Get("Authorization")) != c.statusToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+	}
+
+	c.mu.Lock()
+	type workerStatus struct {
+		ID                string   `json:"id"`
+		Tags              []string `json:"tags,omitempty"`
+		Harnesses         []string `json:"harnesses,omitempty"`
+		ActiveRuns        int      `json:"active_runs"`
+		MaxConcurrentRuns int      `json:"max_concurrent_runs"`
+	}
+	type sessionStatus struct {
+		LinearSessionID string `json:"linear_session_id"`
+		IssueKey        string `json:"issue_key"`
+		Repo            string `json:"repo,omitempty"`
+		Harness         string `json:"harness,omitempty"`
+		WorkerID        string `json:"worker_id,omitempty"`
+		ActiveTurnID    string `json:"active_turn_id,omitempty"`
+		Delegated       bool   `json:"delegated"`
+	}
+
+	workers := make([]workerStatus, 0, len(c.workers))
+	for _, wk := range c.workers {
+		workers = append(workers, workerStatus{
+			ID:                wk.id,
+			Tags:              mapKeysSorted(wk.tags),
+			Harnesses:         mapKeysSorted(wk.harnesses),
+			ActiveRuns:        len(wk.activeTurns),
+			MaxConcurrentRuns: wk.maxConcurrentRuns,
+		})
+	}
+	sort.Slice(workers, func(i, j int) bool { return workers[i].ID < workers[j].ID })
+
+	var sessions []sessionStatus
+	for _, is := range c.issues {
+		for _, ss := range is.sessions {
+			activeTurn := ""
+			if is.activeSessionID == ss.linearSessionID {
+				activeTurn = is.activeTurnID
+			}
+			sessions = append(sessions, sessionStatus{
+				LinearSessionID: ss.linearSessionID,
+				IssueKey:        ss.issueKey,
+				Repo:            is.repoName,
+				Harness:         ss.harness,
+				WorkerID:        is.ownerWorkerID,
+				ActiveTurnID:    activeTurn,
+				Delegated:       ss.delegated,
+			})
+		}
+	}
+	sort.Slice(sessions, func(i, j int) bool { return sessions[i].LinearSessionID < sessions[j].LinearSessionID })
+
+	resp := map[string]any{
+		"workers":             workers,
+		"sessions":            sessions,
+		"queued_turns":        len(c.queued),
+		"last_linear_webhook": formatOptionalTime(c.lastLinearWebhook),
+		"last_github_webhook": formatOptionalTime(c.lastGitHubWebhook),
+	}
+	c.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (c *Coordinator) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
+	if len(c.workerTokens) > 0 {
+		tok := bearerToken(r.Header.Get("Authorization"))
+		if _, ok := c.workerTokens[tok]; !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+	}
+
+	ws, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		c.logger.Warn("websocket accept failed", "err", err)
+		return
+	}
+	ws.SetReadLimit(protocol.MaxWSMessageBytes)
+	defer ws.CloseNow()
+
+	// First frame must be register.
+	regCtx, cancelReg := context.WithTimeout(r.Context(), registerTimeout)
+	_, raw, err := ws.Read(regCtx)
+	cancelReg()
+	if err != nil {
+		c.logger.Warn("worker failed to send register", "err", err)
+		return
+	}
+	var reg protocol.RegisterFrame
+	if err := json.Unmarshal(raw, &reg); err != nil || reg.Type != protocol.TypeRegister || reg.WorkerID == "" {
+		c.logger.Warn("invalid register frame", "err", err)
+		return
+	}
+
+	connCtx, cancelConn := context.WithCancel(r.Context())
+	defer cancelConn()
+
+	connGen := c.genCounter.Add(1)
+	wk := &connectedWorker{
+		id:                reg.WorkerID,
+		connGen:           connGen,
+		tags:              toSet(reg.Tags),
+		harnesses:         toSet(reg.Harnesses),
+		clonedRepos:       toSet(reg.ClonedRepos),
+		maxConcurrentRuns: max(reg.MaxConcurrentRuns, 1),
+		activeTurns:       make(map[string]string),
+		sendCh:            make(chan []byte, 256),
+		cancel:            cancelConn,
+	}
+
+	// Register atomically with sessions + unacked frames.
+	reportedIssues, unknownToRun := c.reconcileRegister(wk, reg)
+
+	// Start single writer goroutine for this connection.
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		ticker := time.NewTicker(wsPingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case data, ok := <-wk.sendCh:
+				if !ok {
+					return
+				}
+				wctx, cancel := context.WithTimeout(connCtx, wsWriteTimeout)
+				err := ws.Write(wctx, websocket.MessageText, data)
+				cancel()
+				if err != nil {
+					cancelConn()
+					return
+				}
+			case <-ticker.C:
+				pctx, cancel := context.WithTimeout(connCtx, wsWriteTimeout)
+				err := ws.Ping(pctx)
+				cancel()
+				if err != nil {
+					cancelConn()
+					return
+				}
+			}
+		}
+	}()
+
+	// Re-run any events held during startup grace for sessions this worker owns.
+	for _, fn := range unknownToRun {
+		go fn()
+	}
+
+	// Reconcile terminal states in Linear for reported issues (catches closures while offline).
+	if len(reportedIssues) > 0 && c.linear != nil {
+		go c.reconcileTerminalIssues(reportedIssues)
+	}
+
+	defer func() {
+		cancelConn()
+		<-writeDone
+		c.onWorkerDisconnect(wk.id, connGen)
+	}()
+
+	for {
+		_, data, err := ws.Read(connCtx)
+		if err != nil {
+			return
+		}
+		c.handleWorkerFrame(wk.id, data)
+	}
+}
+
+func (c *Coordinator) reconcileRegister(wk *connectedWorker, reg protocol.RegisterFrame) (reportedIssues []string, replayCallbacks []func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if prev, ok := c.workers[wk.id]; ok {
+		prev.closed = true
+	}
+	c.workers[wk.id] = wk
+
+	// Index active turns reported by the worker.
+	workerActive := make(map[string]bool)
+	issueSeen := make(map[string]bool)
+
+	for _, s := range reg.Sessions {
+		if s.IssueKey == "" || s.LinearSessionID == "" {
+			continue
+		}
+		issueSeen[s.IssueKey] = true
+		is := c.ensureIssueLocked(s.IssueKey)
+		is.ownerWorkerID = wk.id
+		if s.Repo != "" {
+			is.repoName = s.Repo
+		}
+		ss, ok := is.sessions[s.LinearSessionID]
+		if !ok {
+			ss = &sessionState{
+				linearSessionID: s.LinearSessionID,
+				issueKey:        s.IssueKey,
+				createdAt:       s.CreatedAt,
+			}
+			is.sessions[s.LinearSessionID] = ss
+		}
+		ss.harness = s.Harness
+		ss.delegated = s.Delegated
+		if s.HarnessSessionID != "" {
+			ss.harnessSessionID = s.HarnessSessionID
+		}
+		if !s.CreatedAt.IsZero() {
+			ss.createdAt = s.CreatedAt
+		}
+		c.sessionIndex[s.LinearSessionID] = s.IssueKey
+
+		if s.ActiveTurnID != "" {
+			workerActive[s.ActiveTurnID] = true
+			wk.activeTurns[s.ActiveTurnID] = s.IssueKey
+			is.activeTurnID = s.ActiveTurnID
+			is.activeSessionID = s.LinearSessionID
+		}
+
+		if cbs, ok := c.pendingUnknown[s.LinearSessionID]; ok {
+			replayCallbacks = append(replayCallbacks, cbs...)
+			delete(c.pendingUnknown, s.LinearSessionID)
+		}
+	}
+
+	for key := range issueSeen {
+		c.recomputePrimarySessionLocked(c.issues[key])
+		reportedIssues = append(reportedIssues, key)
+	}
+
+	// Process unacked TurnEvents and TurnDones inline atomically before scheduling new turns!
+	for _, ev := range reg.UnackedEvents {
+		c.handleTurnEventLocked(wk.id, ev)
+	}
+	for _, done := range reg.UnackedDone {
+		c.handleTurnDoneLocked(wk.id, done)
+		workerActive[done.TurnID] = true // already completed; do not re-send start_turn
+	}
+
+	// Re-send any in-flight start_turn that the worker did not report (lost in disconnect).
+	for turnID, disp := range c.dispatchedTurns {
+		if disp.workerID != wk.id {
+			continue
+		}
+		if !workerActive[turnID] {
+			c.logger.Info("resending lost start_turn after reconnect", "worker", wk.id, "turn_id", turnID)
+			wk.activeTurns[turnID] = disp.frame.IssueKey
+			if is := c.issues[disp.frame.IssueKey]; is != nil {
+				is.activeTurnID = turnID
+				is.activeSessionID = disp.frame.LinearSessionID
+			}
+			wk.enqueueLocked(disp.frame)
+		}
+	}
+
+	// Flush any stop_turn commands queued while this worker was offline.
+	if stops := c.pendingStops[wk.id]; len(stops) > 0 {
+		for _, st := range stops {
+			wk.enqueueLocked(st)
+		}
+		delete(c.pendingStops, wk.id)
+	}
+
+	c.scheduleLocked()
+	return reportedIssues, replayCallbacks
+}
+
+func (c *Coordinator) onWorkerDisconnect(workerID string, connGen uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	wk, ok := c.workers[workerID]
+	if !ok || wk.connGen != connGen {
+		return
+	}
+	wk.closed = true
+	delete(c.workers, workerID)
+	c.logger.Info("worker disconnected", "worker", workerID)
+}
+
+func (c *Coordinator) reconcileTerminalIssues(issueKeys []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, key := range issueKeys {
+		issue, err := c.linear.FetchIssue(ctx, key)
+		if err != nil {
+			continue
+		}
+		if linear.IsTerminalState(issue.State.Type) {
+			c.logger.Info("cleaning up issue that became terminal while offline", "issue", key, "state", issue.State.Name)
+			c.initiateCleanup(key, false)
+		}
+	}
+}
+
+func (c *Coordinator) handleWorkerFrame(workerID string, raw []byte) {
+	var env protocol.Envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return
+	}
+	switch env.Type {
+	case protocol.TypeTurnEvent:
+		var ev protocol.TurnEventFrame
+		if err := json.Unmarshal(raw, &ev); err == nil {
+			c.mu.Lock()
+			c.handleTurnEventLocked(workerID, ev)
+			c.mu.Unlock()
+		}
+	case protocol.TypeTurnDone:
+		var done protocol.TurnDoneFrame
+		if err := json.Unmarshal(raw, &done); err == nil {
+			c.mu.Lock()
+			c.handleTurnDoneLocked(workerID, done)
+			c.mu.Unlock()
+		}
+	case protocol.TypeSteerResult:
+		var sr protocol.SteerResultFrame
+		if err := json.Unmarshal(raw, &sr); err == nil {
+			c.handleSteerResult(sr)
+		}
+	}
+}
+
+func (c *Coordinator) handleTurnEventLocked(workerID string, ev protocol.TurnEventFrame) {
+	ack := func() {
+		c.sendAck(workerID, ev.TurnID, ev.Seq)
+	}
+
+	var input linear.ActivityInput
+	input.AgentSessionID = ev.LinearSessionID
+
+	switch ev.Kind {
+	case protocol.EventThought:
+		input.Content = map[string]any{"type": "thought", "body": ev.Body}
+	case protocol.EventActionStart:
+		input.Ephemeral = boolPtr(true)
+		input.Content = map[string]any{
+			"type":      "action",
+			"action":    ev.ToolName,
+			"parameter": ev.Parameter,
+		}
+	case protocol.EventActionEnd:
+		input.Ephemeral = boolPtr(false)
+		input.Content = map[string]any{
+			"type":      "action",
+			"action":    ev.ToolName,
+			"parameter": ev.Parameter,
+			"result":    ev.Body,
+		}
+	case protocol.EventError:
+		input.Content = map[string]any{"type": "error", "body": ev.Body}
+	default:
+		ack()
+		return
+	}
+
+	c.streamer.Enqueue(input, ack)
+}
+
+func (c *Coordinator) handleTurnDoneLocked(workerID string, done protocol.TurnDoneFrame) {
+	delete(c.dispatchedTurns, done.TurnID)
+	if wk, ok := c.workers[workerID]; ok {
+		delete(wk.activeTurns, done.TurnID)
+	}
+
+	issueKey := c.sessionIndex[done.LinearSessionID]
+	var is *issueState
+	if issueKey != "" {
+		is = c.issues[issueKey]
+	}
+
+	if is != nil {
+		if ss, ok := is.sessions[done.LinearSessionID]; ok && done.HarnessSessionID != "" {
+			ss.harnessSessionID = done.HarnessSessionID
+		}
+		if is.activeTurnID == done.TurnID {
+			is.activeTurnID = ""
+			is.activeSessionID = ""
+		}
+	}
+
+	// Any steer sent for this turn that never got a steer_result must become a follow-up Turn.
+	for steerID, ps := range c.pendingSteers {
+		if ps.turnID == done.TurnID {
+			delete(c.pendingSteers, steerID)
+			if is != nil && !is.cleanupPending {
+				c.enqueueFollowUpLocked(is, ps.linearSessionID, ps.message)
+			}
+		}
+	}
+
+	// Map TurnDone status to final Linear Activity, acking only after posting completes.
+	ack := func() {
+		c.sendAck(workerID, done.TurnID, done.Seq)
+	}
+	var finalAct linear.ActivityInput
+	finalAct.AgentSessionID = done.LinearSessionID
+	switch done.Status {
+	case protocol.StatusInterrupted:
+		body := done.FinalText
+		if strings.TrimSpace(body) == "" {
+			body = "Stopped."
+		}
+		finalAct.Content = map[string]any{"type": "response", "body": body}
+	case protocol.StatusFailed:
+		errBody := done.Error
+		if errBody == "" {
+			errBody = "Turn failed."
+		}
+		finalAct.Content = map[string]any{"type": "error", "body": errBody}
+	default:
+		body := done.FinalText
+		if strings.TrimSpace(body) == "" {
+			body = "Done."
+		}
+		finalAct.Content = map[string]any{"type": "response", "body": body}
+	}
+	c.streamer.Enqueue(finalAct, ack)
+
+	// If cleanup was pending (either human stop or direct-push app Done), flush then clean up.
+	if is != nil && is.cleanupPending && is.activeTurnID == "" {
+		if is.cleanupTimer != nil {
+			is.cleanupTimer.Stop()
+			is.cleanupTimer = nil
+		}
+		sessionID := done.LinearSessionID
+		key := is.issueKey
+		go c.flushAndCleanup(key, sessionID)
+		return
+	}
+
+	c.scheduleLocked()
+}
+
+func (c *Coordinator) handleSteerResult(sr protocol.SteerResultFrame) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ps, ok := c.pendingSteers[sr.SteerID]
+	if !ok {
+		return
+	}
+	delete(c.pendingSteers, sr.SteerID)
+	if !sr.Accepted {
+		if is := c.issues[ps.issueKey]; is != nil && !is.cleanupPending {
+			c.enqueueFollowUpLocked(is, ps.linearSessionID, ps.message)
+			c.scheduleLocked()
+		}
+	}
+}
+
+func (c *Coordinator) sendAck(workerID, turnID string, seq int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if wk, ok := c.workers[workerID]; ok {
+		wk.enqueueLocked(protocol.AckFrame{
+			Type:   protocol.TypeAck,
+			TurnID: turnID,
+			Seq:    seq,
+		})
+	}
+}
+
+func (c *Coordinator) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
+	if c.linearSecret == "" {
+		http.Error(w, "linear webhook secret not configured", http.StatusServiceUnavailable)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, protocol.MaxWSMessageBytes))
+	if err != nil {
+		http.Error(w, "read body failed", http.StatusBadRequest)
+		return
+	}
+	sig := r.Header.Get("Linear-Signature")
+	if !linear.VerifySignature(c.linearSecret, body, sig) {
+		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		return
+	}
+	payload, err := linear.ParseWebhook(body)
+	if err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if !linear.ValidateTimestamp(payload.WebhookTimestamp, time.Now()) {
+		http.Error(w, "stale webhook timestamp", http.StatusBadRequest)
+		return
+	}
+	dedupeKey := r.Header.Get("Linear-Delivery")
+	if dedupeKey == "" {
+		dedupeKey = sig
+	}
+	if c.deduper.SeenBefore(dedupeKey) {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	c.mu.Lock()
+	c.lastLinearWebhook = time.Now().UTC()
+	c.mu.Unlock()
+
+	// Respond 200 immediately (inside Linear's 5s timeout) and process asynchronously.
+	go c.processLinearWebhook(payload)
+	w.WriteHeader(http.StatusOK)
+}
+
+func (c *Coordinator) processLinearWebhook(p *linear.WebhookPayload) {
+	switch p.Type {
+	case "AgentSessionEvent":
+		switch p.Action {
+		case "created":
+			c.handleSessionCreated(p)
+		case "prompted":
+			c.handleSessionPrompted(p)
+		}
+	case "Issue":
+		switch p.Action {
+		case "update":
+			c.handleIssueUpdate(p)
+		case "remove":
+			if issue, err := p.IssueData(); err == nil && issue.Identifier != "" {
+				c.initiateCleanup(issue.Identifier, false)
+			}
+		}
+	case "AppUserNotification":
+		if p.Notification != nil && p.Notification.Type == "issueUnassignedFromYou" &&
+			p.Notification.Issue != nil && p.Notification.Issue.Identifier != "" {
+			c.initiateCleanup(p.Notification.Issue.Identifier, false)
+		}
+	}
+}
+
+func (c *Coordinator) handleSessionCreated(p *linear.WebhookPayload) {
+	if p.AgentSession == nil || p.AgentSession.ID == "" || p.AgentSession.Issue == nil {
+		return
+	}
+	sessionID := p.AgentSession.ID
+	whIssue := p.AgentSession.Issue
+	isMention := p.AgentSession.IsMentionTriggered()
+	triggerComment := ""
+	if p.AgentSession.Comment != nil {
+		triggerComment = p.AgentSession.Comment.Body
+	}
+
+	// Post immediate ephemeral thought before GraphQL hydration (inside Linear's 10s window).
+	c.postEphemeralThought(sessionID, "Starting...")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var issue *linear.Issue
+	if c.linear != nil {
+		lookup := whIssue.ID
+		if lookup == "" {
+			lookup = whIssue.Identifier
+		}
+		if fetched, err := c.linear.FetchIssue(ctx, lookup); err == nil {
+			issue = fetched
+		} else {
+			c.logger.Warn("hydrate issue failed; falling back to webhook payload", "issue", whIssue.Identifier, "err", err)
+		}
+	}
+	if issue == nil {
+		issue = &linear.Issue{
+			ID:          whIssue.ID,
+			Identifier:  whIssue.Identifier,
+			Title:       whIssue.Title,
+			Description: whIssue.Description,
+			URL:         whIssue.URL,
+			BranchName:  whIssue.BranchName,
+		}
+		if whIssue.State != nil {
+			issue.State = linear.WorkflowState{
+				ID:   whIssue.State.ID,
+				Name: whIssue.State.Name,
+				Type: whIssue.State.Type,
+			}
+		}
+		if whIssue.Team != nil {
+			issue.TeamID = whIssue.Team.ID
+			issue.TeamKey = whIssue.Team.Key
+		}
+	}
+
+	// On delegation (not @mention), transition pre-started Issues to first started state.
+	if !isMention && c.linear != nil && linear.IsPreStartedState(issue.State.Type) {
+		if target, ok := linear.FirstStartedState(issue.TeamStates); ok {
+			if err := c.linear.UpdateIssueState(ctx, issue.ID, target.ID); err != nil {
+				c.logger.Warn("failed to move delegated issue to started state", "issue", issue.Identifier, "err", err)
+			} else {
+				issue.State = target
+			}
+		}
+	}
+
+	tags := ParseIssueTags(issue.Description)
+
+	c.mu.Lock()
+	is := c.ensureIssueLocked(issue.Identifier)
+	is.issueID = issue.ID
+	ss := &sessionState{
+		linearSessionID: sessionID,
+		issueKey:        issue.Identifier,
+		delegated:       !isMention,
+		createdAt:       time.Now().UTC(),
+		cachedIssue:     issue,
+		cachedGuidance:  p.Guidance,
+		cachedTrigger:   triggerComment,
+	}
+	is.sessions[sessionID] = ss
+	c.sessionIndex[sessionID] = issue.Identifier
+	c.recomputePrimarySessionLocked(is)
+
+	repo, baseOverride, matched := ResolveRepo(c.cfg, is.repoName, issue, tags)
+	if !matched {
+		ss.awaitingRepo = true
+		c.mu.Unlock()
+		c.postRepoElicitation(sessionID)
+		return
+	}
+
+	c.dispatchInitialTurnLocked(is, ss, repo, baseOverride, issue, tags, p.Guidance, isMention, triggerComment)
+	c.mu.Unlock()
+}
+
+func (c *Coordinator) dispatchInitialTurnLocked(
+	is *issueState,
+	ss *sessionState,
+	repo config.RepoConfig,
+	baseOverride string,
+	issue *linear.Issue,
+	tags IssueTags,
+	guidance []linear.GuidanceItem,
+	isMention bool,
+	triggerComment string,
+) {
+	is.repoName = repo.Name
+	ss.awaitingRepo = false
+
+	harnessName := c.cfg.ResolveHarness(repo, tags.Harness)
+	modelName := c.cfg.ResolveModel(repo, harnessName, tags.Model)
+	ss.harness = harnessName
+	ss.model = modelName
+
+	branchName := issue.BranchName
+	if branchName == "" {
+		branchName = strings.ToLower(issue.Identifier)
+	}
+	baseBranch := baseOverride
+	if baseBranch == "" && issue.Parent != nil && issue.Parent.BranchName != "" {
+		baseBranch = issue.Parent.BranchName
+	}
+	if baseBranch == "" {
+		baseBranch = repo.DefaultBranch
+	}
+	is.branchName = branchName
+	is.baseBranch = baseBranch
+
+	prompt := BuildInitialPrompt(repo, issue, branchName, baseBranch, guidance, isMention, triggerComment)
+
+	c.queued = append(c.queued, &queuedTurn{
+		linearSessionID: ss.linearSessionID,
+		issueKey:        issue.Identifier,
+		isInitial:       true,
+		delegated:       ss.delegated,
+		prompt:          prompt,
+		repo:            repo,
+		branchName:      branchName,
+		baseBranch:      baseBranch,
+		harness:         harnessName,
+		model:           modelName,
+	})
+	c.scheduleLocked()
+}
+
+func (c *Coordinator) handleSessionPrompted(p *linear.WebhookPayload) {
+	if p.AgentSession == nil || p.AgentSession.ID == "" {
+		return
+	}
+	sessionID := p.AgentSession.ID
+	body := ""
+	if p.AgentActivity != nil {
+		body = strings.TrimSpace(p.AgentActivity.Content.Body)
+	}
+	isStop := p.AgentActivity.IsStopSignal()
+
+	c.mu.Lock()
+	issueKey, known := c.sessionIndex[sessionID]
+	if !known {
+		// Stateless Repo selection recovery if Coordinator restarted before Repo was bound:
+		if !isStop && p.AgentSession.Issue != nil {
+			if repo, ok := MatchRepoSelection(c.cfg, body); ok {
+				c.mu.Unlock()
+				c.completeStatelessRepoSelection(p, repo)
+				return
+			}
+		}
+		// Hold events for unknown sessions during startup grace window while Workers reconnect.
+		if time.Since(c.startedAt) < c.startupGrace {
+			c.pendingUnknown[sessionID] = append(c.pendingUnknown[sessionID], func() {
+				c.handleSessionPrompted(p)
+			})
+			delay := c.startupGrace - time.Since(c.startedAt)
+			c.mu.Unlock()
+			time.AfterFunc(delay, func() { c.expireUnknownSession(sessionID) })
+			return
+		}
+		c.mu.Unlock()
+		c.postError(sessionID, "Session is not attached to any connected Worker.")
+		return
+	}
+
+	is := c.issues[issueKey]
+	ss := is.sessions[sessionID]
+
+	if isStop {
+		c.stopSessionLocked(is, sessionID)
+		c.mu.Unlock()
+		return
+	}
+
+	// Stateless Repo selection handling when awaiting Repo.
+	if ss.awaitingRepo || is.repoName == "" {
+		repo, ok := MatchRepoSelection(c.cfg, body)
+		if !ok {
+			c.mu.Unlock()
+			c.postRepoElicitation(sessionID)
+			return
+		}
+		issue := ss.cachedIssue
+		if issue == nil && p.AgentSession.Issue != nil {
+			issue = &linear.Issue{
+				ID:          p.AgentSession.Issue.ID,
+				Identifier:  p.AgentSession.Issue.Identifier,
+				Title:       p.AgentSession.Issue.Title,
+				Description: p.AgentSession.Issue.Description,
+				URL:         p.AgentSession.Issue.URL,
+				BranchName:  p.AgentSession.Issue.BranchName,
+			}
+		}
+		tags := ParseIssueTags(issue.Description)
+		c.dispatchInitialTurnLocked(is, ss, repo, tags.BaseBranch, issue, tags, ss.cachedGuidance, !ss.delegated, ss.cachedTrigger)
+		c.mu.Unlock()
+		return
+	}
+
+	actor := ""
+	if p.AgentActivity != nil && p.AgentActivity.User != nil {
+		actor = p.AgentActivity.User.Name
+	} else if p.Actor != nil {
+		actor = p.Actor.Name
+	}
+	msg := FormatWakePrompt([]WakeEvent{{
+		Source: "Linear reply",
+		Actor:  actor,
+		Body:   body,
+	}})
+
+	c.deliverMessageToSessionLocked(is, sessionID, msg)
+	c.mu.Unlock()
+}
+
+func (c *Coordinator) completeStatelessRepoSelection(p *linear.WebhookPayload, repo config.RepoConfig) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	whIssue := p.AgentSession.Issue
+	var issue *linear.Issue
+	if c.linear != nil {
+		lookup := whIssue.ID
+		if lookup == "" {
+			lookup = whIssue.Identifier
+		}
+		issue, _ = c.linear.FetchIssue(ctx, lookup)
+	}
+	if issue == nil {
+		issue = &linear.Issue{
+			ID:          whIssue.ID,
+			Identifier:  whIssue.Identifier,
+			Title:       whIssue.Title,
+			Description: whIssue.Description,
+			URL:         whIssue.URL,
+			BranchName:  whIssue.BranchName,
+		}
+	}
+	tags := ParseIssueTags(issue.Description)
+
+	c.mu.Lock()
+	is := c.ensureIssueLocked(issue.Identifier)
+	is.issueID = issue.ID
+	ss := &sessionState{
+		linearSessionID: p.AgentSession.ID,
+		issueKey:        issue.Identifier,
+		delegated:       !p.AgentSession.IsMentionTriggered(),
+		createdAt:       time.Now().UTC(),
+		cachedIssue:     issue,
+	}
+	is.sessions[ss.linearSessionID] = ss
+	c.sessionIndex[ss.linearSessionID] = issue.Identifier
+	c.recomputePrimarySessionLocked(is)
+	c.dispatchInitialTurnLocked(is, ss, repo, tags.BaseBranch, issue, tags, nil, !ss.delegated, "")
+	c.mu.Unlock()
+}
+
+func (c *Coordinator) expireUnknownSession(sessionID string) {
+	c.mu.Lock()
+	cbs, ok := c.pendingUnknown[sessionID]
+	if !ok {
+		c.mu.Unlock()
+		return
+	}
+	delete(c.pendingUnknown, sessionID)
+	c.mu.Unlock()
+	if len(cbs) > 0 {
+		c.postError(sessionID, "Timed out waiting for owning Worker to reconnect.")
+	}
+}
+
+func (c *Coordinator) handleIssueUpdate(p *linear.WebhookPayload) {
+	whIssue, err := p.IssueData()
+	if err != nil || whIssue.Identifier == "" {
+		return
+	}
+
+	var viewerID string
+	if c.linear != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		viewerID, _ = c.linear.ViewerID(ctx)
+		cancel()
+	}
+	isAppActor := viewerID != "" && p.ActorID() == viewerID
+
+	// 1. Terminal state transition (NEVER filtered for own-actor — direct-push sets Done!).
+	if _, stateChanged := p.UpdatedFrom["stateId"]; stateChanged && whIssue.State != nil && linear.IsTerminalState(whIssue.State.Type) {
+		c.initiateCleanup(whIssue.Identifier, isAppActor)
+		// Wake parent Primary Session if this child Issue has a tracked parent (M3).
+		c.maybeWakeParentOnChildTerminal(whIssue)
+		return
+	}
+
+	// 2. Title or description edits (ignore own-actor edits to prevent self-wake loops).
+	if isAppActor {
+		return
+	}
+	_, titleChanged := p.UpdatedFrom["title"]
+	_, descChanged := p.UpdatedFrom["description"]
+	if titleChanged || descChanged {
+		var parts []string
+		if titleChanged {
+			parts = append(parts, fmt.Sprintf("Title updated to: %s", whIssue.Title))
+		}
+		if descChanged {
+			parts = append(parts, fmt.Sprintf("Description updated to:\n%s", whIssue.Description))
+		}
+		actor := ""
+		if p.Actor != nil {
+			actor = p.Actor.Name
+		}
+		c.EnqueueDebouncedWake(whIssue.Identifier, WakeEvent{
+			Source: "Linear issue_update",
+			Event:  "issue updated",
+			Actor:  actor,
+			Link:   whIssue.URL,
+			Body:   "<issue_update>\n" + strings.Join(parts, "\n\n") + "\n</issue_update>",
+		})
+	}
+}
+
+func (c *Coordinator) maybeWakeParentOnChildTerminal(child *linear.WebhookIssue) {
+	if child.ParentID == "" && c.linear == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var parentKey, stateName, prURL string
+	if child.State != nil {
+		stateName = child.State.Name
+	}
+	if c.linear != nil {
+		lookup := child.ID
+		if lookup == "" {
+			lookup = child.Identifier
+		}
+		if full, err := c.linear.FetchIssue(ctx, lookup); err == nil {
+			if full.Parent != nil {
+				parentKey = full.Parent.Identifier
+			}
+			if full.State.Name != "" {
+				stateName = full.State.Name
+			}
+			for _, att := range full.Attachments {
+				if strings.Contains(att.URL, "/pull/") {
+					prURL = att.URL
+					break
+				}
+			}
+		}
+	}
+	if parentKey == "" && child.ParentID != "" {
+		c.mu.Lock()
+		for k, is := range c.issues {
+			if is.issueID == child.ParentID {
+				parentKey = k
+				break
+			}
+		}
+		c.mu.Unlock()
+	}
+	if parentKey == "" {
+		return
+	}
+	body := fmt.Sprintf("Sub-issue %s reached terminal state: %s.", child.Identifier, stateName)
+	if prURL != "" {
+		body += fmt.Sprintf("\nLinked PR: %s", prURL)
+	}
+	c.EnqueueDebouncedWake(parentKey, WakeEvent{
+		Source: "Linear sub-issue",
+		Event:  fmt.Sprintf("sub-issue %s closed (%s)", child.Identifier, stateName),
+		Link:   prURL,
+		Body:   body,
+	})
+}
+
+func (c *Coordinator) deliverDebouncedWake(issueKey string, events []WakeEvent) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	is, ok := c.issues[issueKey]
+	if !ok || is.cleanupPending || is.primarySessionID == "" {
+		return
+	}
+	msg := FormatWakePrompt(events)
+	c.deliverMessageToSessionLocked(is, is.primarySessionID, msg)
+}
+
+func (c *Coordinator) deliverMessageToSessionLocked(is *issueState, sessionID, message string) {
+	// If the exact same Session is currently mid-Turn, steer it; otherwise queue a follow-up Turn.
+	if is.activeTurnID != "" && is.activeSessionID == sessionID {
+		wk := c.workers[is.ownerWorkerID]
+		if wk != nil {
+			steerID := newID("steer")
+			c.pendingSteers[steerID] = &pendingSteer{
+				steerID:         steerID,
+				turnID:          is.activeTurnID,
+				linearSessionID: sessionID,
+				issueKey:        is.issueKey,
+				message:         message,
+			}
+			if wk.enqueueLocked(protocol.SteerTurnFrame{
+				Type:            protocol.TypeSteerTurn,
+				LinearSessionID: sessionID,
+				TurnID:          is.activeTurnID,
+				SteerID:         steerID,
+				Message:         message,
+			}) {
+				return
+			}
+			delete(c.pendingSteers, steerID)
+		}
+	}
+	c.enqueueFollowUpLocked(is, sessionID, message)
+	c.scheduleLocked()
+}
+
+func (c *Coordinator) enqueueFollowUpLocked(is *issueState, sessionID, message string) {
+	ss, ok := is.sessions[sessionID]
+	if !ok {
+		return
+	}
+	repo, ok := c.cfg.Repos[is.repoName]
+	if !ok {
+		return
+	}
+	qt := &queuedTurn{
+		linearSessionID: sessionID,
+		issueKey:        is.issueKey,
+		isInitial:       false,
+		delegated:       ss.delegated,
+		prompt:          message,
+		repo:            repo,
+		branchName:      is.branchName,
+		baseBranch:      is.baseBranch,
+		harness:         ss.harness,
+		model:           ss.model,
+		resumeSessionID: ss.harnessSessionID,
+	}
+	// Wake-before-fork: insert follow-ups after existing follow-ups but ahead of initial turns.
+	idx := len(c.queued)
+	for i, existing := range c.queued {
+		if existing.isInitial {
+			idx = i
+			break
+		}
+	}
+	c.queued = append(c.queued, nil)
+	copy(c.queued[idx+1:], c.queued[idx:])
+	c.queued[idx] = qt
+}
+
+func (c *Coordinator) stopSessionLocked(is *issueState, sessionID string) {
+	// Remove queued turns for this session and cancel debounced wakes if it is the primary session.
+	filtered := c.queued[:0]
+	for _, qt := range c.queued {
+		if qt.linearSessionID == sessionID {
+			continue
+		}
+		filtered = append(filtered, qt)
+	}
+	c.queued = filtered
+	if is.primarySessionID == sessionID {
+		c.debouncer.Cancel(is.issueKey)
+	}
+
+	if is.activeTurnID != "" && is.activeSessionID == sessionID {
+		frame := protocol.StopTurnFrame{
+			Type:            protocol.TypeStopTurn,
+			LinearSessionID: sessionID,
+			TurnID:          is.activeTurnID,
+		}
+		if wk, ok := c.workers[is.ownerWorkerID]; ok {
+			wk.enqueueLocked(frame)
+		} else if is.ownerWorkerID != "" {
+			c.pendingStops[is.ownerWorkerID] = append(c.pendingStops[is.ownerWorkerID], frame)
+		}
+	} else {
+		// Nothing active; still confirm stop in Linear.
+		c.streamer.Enqueue(linear.ActivityInput{
+			AgentSessionID: sessionID,
+			Content:        map[string]any{"type": "response", "body": "Stopped."},
+		}, nil)
+	}
+}
+
+func (c *Coordinator) initiateCleanup(issueKey string, deferIfActive bool) {
+	c.debouncer.Cancel(issueKey)
+
+	c.mu.Lock()
+	is, ok := c.issues[issueKey]
+	if !ok {
+		c.mu.Unlock()
+		return
+	}
+	is.gen++
+	gen := is.gen
+
+	// Drop all queued turns for this Issue.
+	filtered := c.queued[:0]
+	for _, qt := range c.queued {
+		if qt.issueKey == issueKey {
+			continue
+		}
+		filtered = append(filtered, qt)
+	}
+	c.queued = filtered
+	is.cleanupPending = true
+
+	if is.activeTurnID != "" {
+		activeSession := is.activeSessionID
+		activeTurn := is.activeTurnID
+		if deferIfActive {
+			// App set Done itself (e.g., direct-push): wait for turn_done up to cleanupWait.
+			if is.cleanupTimer != nil {
+				is.cleanupTimer.Stop()
+			}
+			is.cleanupTimer = time.AfterFunc(c.cleanupWait, func() {
+				c.forceStopForCleanup(issueKey, gen)
+			})
+			c.mu.Unlock()
+			return
+		}
+		// Human closed or unassigned: stop immediately; handleTurnDoneLocked will flush & clean up.
+		frame := protocol.StopTurnFrame{
+			Type:            protocol.TypeStopTurn,
+			LinearSessionID: activeSession,
+			TurnID:          activeTurn,
+		}
+		if wk, ok := c.workers[is.ownerWorkerID]; ok {
+			wk.enqueueLocked(frame)
+		} else if is.ownerWorkerID != "" {
+			c.pendingStops[is.ownerWorkerID] = append(c.pendingStops[is.ownerWorkerID], frame)
+		}
+		c.mu.Unlock()
+		return
+	}
+
+	primarySession := is.primarySessionID
+	c.mu.Unlock()
+
+	go c.flushAndCleanup(issueKey, primarySession)
+}
+
+func (c *Coordinator) forceStopForCleanup(issueKey string, gen uint64) {
+	c.mu.Lock()
+	is, ok := c.issues[issueKey]
+	if !ok || is.gen != gen || is.activeTurnID == "" {
+		c.mu.Unlock()
+		return
+	}
+	frame := protocol.StopTurnFrame{
+		Type:            protocol.TypeStopTurn,
+		LinearSessionID: is.activeSessionID,
+		TurnID:          is.activeTurnID,
+	}
+	if wk, ok := c.workers[is.ownerWorkerID]; ok {
+		wk.enqueueLocked(frame)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Coordinator) flushAndCleanup(issueKey, sessionID string) {
+	if sessionID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		c.streamer.Flush(ctx, sessionID)
+		cancel()
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	is, ok := c.issues[issueKey]
+	if !ok || is.activeTurnID != "" {
+		return
+	}
+	if repo, ok := c.cfg.Repos[is.repoName]; ok {
+		if wk, ok := c.workers[is.ownerWorkerID]; ok {
+			wk.enqueueLocked(protocol.CleanupIssueFrame{
+				Type:        protocol.TypeCleanupIssue,
+				IssueKey:    issueKey,
+				RepoGitHub:  repo.GitHub,
+				TeardownCmd: repo.TeardownCmd,
+			})
+		}
+	}
+	for sid := range is.sessions {
+		delete(c.sessionIndex, sid)
+	}
+	delete(c.issues, issueKey)
+	c.scheduleLocked()
+}
+
+// scheduleLocked dispatches ready queued turns in wake-before-fork order, skipping
+// turns blocked on a busy Issue Worktree or offline Worker so unrelated Issues proceed.
+func (c *Coordinator) scheduleLocked() {
+	var remaining []*queuedTurn
+	for _, qt := range c.queued {
+		is := c.issues[qt.issueKey]
+		if is == nil || is.cleanupPending {
+			continue
+		}
+		// Per-Issue Worktree lock: only one Turn per Issue at a time.
+		if is.activeTurnID != "" {
+			remaining = append(remaining, qt)
+			continue
+		}
+
+		wk, errMsg, waitOffline := c.selectWorkerLocked(is, qt)
+		if errMsg != "" {
+			c.postError(qt.linearSessionID, errMsg)
+			continue
+		}
+		if wk == nil {
+			if waitOffline {
+				c.postEphemeralThought(qt.linearSessionID, "Worker offline; queued until reconnect.")
+			} else {
+				c.postEphemeralThought(qt.linearSessionID, "Queued — waiting for an available worker slot.")
+			}
+			remaining = append(remaining, qt)
+			continue
+		}
+
+		turnID := newID("turn")
+		is.ownerWorkerID = wk.id
+		is.activeTurnID = turnID
+		is.activeSessionID = qt.linearSessionID
+		wk.activeTurns[turnID] = qt.issueKey
+
+		frame := protocol.StartTurnFrame{
+			Type:            protocol.TypeStartTurn,
+			LinearSessionID: qt.linearSessionID,
+			TurnID:          turnID,
+			IssueKey:        qt.issueKey,
+			IsInitial:       qt.isInitial,
+			Delegated:       qt.delegated,
+			Prompt:          qt.prompt,
+			RepoSpec:        toRepoSpec(qt.repo),
+			BranchName:      qt.branchName,
+			BaseBranch:      qt.baseBranch,
+			Harness:         qt.harness,
+			Model:           qt.model,
+			ResumeSessionID: qt.resumeSessionID,
+		}
+
+		// Hydrate per-Turn Linear credentials async before sending start_turn so we never
+		// perform network I/O under c.mu.
+		go c.dispatchStartTurn(wk.id, frame)
+	}
+	c.queued = remaining
+}
+
+func (c *Coordinator) dispatchStartTurn(workerID string, frame protocol.StartTurnFrame) {
+	env := make(map[string]string)
+	if c.linear != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if tok, err := c.linear.BearerToken(ctx); err == nil && tok != "" {
+			env["LINEAR_API_TOKEN"] = "Bearer " + tok
+		}
+		if uid, err := c.linear.ViewerID(ctx); err == nil && uid != "" {
+			env["FOREGENT_LINEAR_USER_ID"] = uid
+		}
+		cancel()
+	}
+	frame.Env = env
+
+	c.mu.Lock()
+	c.dispatchedTurns[frame.TurnID] = dispatchedTurn{workerID: workerID, frame: frame}
+	wk := c.workers[workerID]
+	if wk != nil {
+		wk.enqueueLocked(frame)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Coordinator) selectWorkerLocked(is *issueState, qt *queuedTurn) (wk *connectedWorker, fatalErr string, workerOffline bool) {
+	// Sticky Issue -> Worker affinity.
+	if is.ownerWorkerID != "" {
+		owner, ok := c.workers[is.ownerWorkerID]
+		if !ok {
+			return nil, "", true
+		}
+		if _, hasHarness := owner.harnesses[qt.harness]; !hasHarness {
+			return nil, fmt.Sprintf("Worker %q owning %s does not have Harness %q installed.", owner.id, is.issueKey, qt.harness), false
+		}
+		if owner.freeSlots() <= 0 {
+			return nil, "", false
+		}
+		return owner, "", false
+	}
+
+	// New Issue: pick least-loaded eligible Worker, tie-breaking on locally cloned Repo.
+	var best *connectedWorker
+	for _, candidate := range c.workers {
+		if !candidate.hasAllTags(qt.repo.WorkerTags) {
+			continue
+		}
+		if _, ok := candidate.harnesses[qt.harness]; !ok {
+			continue
+		}
+		if candidate.freeSlots() <= 0 {
+			continue
+		}
+		if best == nil {
+			best = candidate
+			continue
+		}
+		if candidate.freeSlots() > best.freeSlots() {
+			best = candidate
+			continue
+		}
+		if candidate.freeSlots() == best.freeSlots() {
+			_, cCloned := candidate.clonedRepos[qt.repo.GitHub]
+			_, bCloned := best.clonedRepos[qt.repo.GitHub]
+			if cCloned && !bCloned {
+				best = candidate
+			}
+		}
+	}
+	return best, "", false
+}
+
+func (c *Coordinator) ensureIssueLocked(issueKey string) *issueState {
+	is, ok := c.issues[issueKey]
+	if !ok {
+		is = &issueState{
+			issueKey: issueKey,
+			sessions: make(map[string]*sessionState),
+		}
+		c.issues[issueKey] = is
+	}
+	return is
+}
+
+func (c *Coordinator) recomputePrimarySessionLocked(is *issueState) {
+	var bestDelegated *sessionState
+	var bestAny *sessionState
+	for _, ss := range is.sessions {
+		if ss.delegated {
+			if bestDelegated == nil || ss.createdAt.After(bestDelegated.createdAt) {
+				bestDelegated = ss
+			}
+		}
+		if bestAny == nil || ss.createdAt.After(bestAny.createdAt) {
+			bestAny = ss
+		}
+	}
+	if bestDelegated != nil {
+		is.primarySessionID = bestDelegated.linearSessionID
+	} else if bestAny != nil {
+		is.primarySessionID = bestAny.linearSessionID
+	}
+}
+
+func (c *Coordinator) postEphemeralThought(sessionID, body string) {
+	c.streamer.Enqueue(linear.ActivityInput{
+		AgentSessionID: sessionID,
+		Ephemeral:      boolPtr(true),
+		Content:        map[string]any{"type": "thought", "body": body},
+	}, nil)
+}
+
+func (c *Coordinator) postError(sessionID, body string) {
+	c.streamer.Enqueue(linear.ActivityInput{
+		AgentSessionID: sessionID,
+		Content:        map[string]any{"type": "error", "body": body},
+	}, nil)
+}
+
+func (c *Coordinator) postRepoElicitation(sessionID string) {
+	names := sortedRepoNames(c.cfg)
+	options := make([]map[string]string, 0, len(names))
+	lines := make([]string, 0, len(names))
+	for _, name := range names {
+		r := c.cfg.Repos[name]
+		options = append(options, map[string]string{"value": name})
+		lines = append(lines, fmt.Sprintf("- `%s` (%s)", name, r.GitHub))
+	}
+	c.streamer.Enqueue(linear.ActivityInput{
+		AgentSessionID: sessionID,
+		Content: map[string]any{
+			"type": "elicitation",
+			"body": "Which Repo should this Issue use?\n\n" + strings.Join(lines, "\n"),
+		},
+		Signal:         "select",
+		SignalMetadata: map[string]any{"options": options},
+	}, nil)
+}
+
+func toRepoSpec(r config.RepoConfig) protocol.RepoSpec {
+	spec := protocol.RepoSpec{
+		Name:          r.Name,
+		GitHub:        r.GitHub,
+		DefaultBranch: r.DefaultBranch,
+		MergePolicy:   r.MergePolicy,
+		SetupCmd:      r.SetupCmd,
+		TeardownCmd:   r.TeardownCmd,
+	}
+	if r.Dotfiles != nil {
+		spec.Dotfiles = &protocol.DotfilesSpec{
+			Repo: r.Dotfiles.Repo,
+			Path: r.Dotfiles.Path,
+		}
+	}
+	return spec
+}
+
+func bearerToken(authHeader string) string {
+	const prefix = "Bearer "
+	if strings.HasPrefix(authHeader, prefix) {
+		return strings.TrimSpace(strings.TrimPrefix(authHeader, prefix))
+	}
+	return ""
+}
+
+func toSet(items []string) map[string]struct{} {
+	m := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		m[item] = struct{}{}
+	}
+	return m
+}
+
+func mapKeysSorted(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func formatOptionalTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format(time.RFC3339)
+}
+
+func newID(prefix string) string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return prefix + "-" + hex.EncodeToString(b[:])
+}

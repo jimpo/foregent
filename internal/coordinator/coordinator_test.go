@@ -1,0 +1,712 @@
+package coordinator_test
+
+import (
+	"context"
+	"net"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jimpo/foregent/internal/config"
+	"github.com/jimpo/foregent/internal/coordinator"
+	"github.com/jimpo/foregent/internal/harness"
+	"github.com/jimpo/foregent/internal/linear"
+	"github.com/jimpo/foregent/internal/sim"
+	"github.com/jimpo/foregent/internal/worker"
+)
+
+// fakeHarness is a programmable Harness for deterministic wire-level E2E tests.
+type fakeHarness struct {
+	name string
+	run  func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) *fakeHandle
+}
+
+func (f *fakeHarness) Name() string { return f.name }
+func (f *fakeHarness) Start(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) (harness.RunHandle, error) {
+	return f.run(ctx, req, emit), nil
+}
+
+type fakeHandle struct {
+	steerFn func(ctx context.Context, msg string) error
+	stopFn  func(ctx context.Context) error
+	waitFn  func() (harness.RunResult, error)
+}
+
+func (h *fakeHandle) Steer(ctx context.Context, msg string) error {
+	if h.steerFn != nil {
+		return h.steerFn(ctx, msg)
+	}
+	return nil
+}
+
+func (h *fakeHandle) Stop(ctx context.Context) error {
+	if h.stopFn != nil {
+		return h.stopFn(ctx)
+	}
+	return nil
+}
+
+func (h *fakeHandle) Wait() (harness.RunResult, error) {
+	return h.waitFn()
+}
+
+type e2eEnv struct {
+	t           *testing.T
+	tmpDir      string
+	bareRepo    string
+	sim         *sim.Sim
+	cfg         *config.Config
+	coord       *coordinator.Coordinator
+	coordServer *httptest.Server
+	worker      *worker.Worker
+	cancelWk    context.CancelFunc
+	wkDone      chan error
+}
+
+func setupE2E(t *testing.T, tomlCfg string, maxConcurrent int, fh *fakeHarness) *e2eEnv {
+	t.Helper()
+	tmp := t.TempDir()
+	bare, err := sim.InitBareGitRepo(tmp, "demo")
+	if err != nil {
+		t.Fatalf("InitBareGitRepo: %v", err)
+	}
+	cfg, err := config.Parse([]byte(tomlCfg))
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+
+	s := sim.New("lin-sec", "gh-sec")
+	t.Cleanup(s.Close)
+
+	tp := linear.NewTokenProvider(s.URL(), "cid", "csec", nil)
+	lc := linear.NewClient(s.URL(), tp, nil)
+
+	coord := coordinator.New(coordinator.Options{
+		Config:              cfg,
+		LinearClient:        lc,
+		LinearWebhookSecret: "lin-sec",
+		WorkerTokens:        []string{"wk-tok"},
+		StartupGrace:        2 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		DebounceDelay:       25 * time.Millisecond,
+	})
+	srv := httptest.NewServer(coord.Handler())
+	t.Cleanup(srv.Close)
+	s.CoordinatorURL = srv.URL
+
+	workRoot := filepath.Join(tmp, "workroot")
+	gm := worker.NewGitManager(workRoot, "")
+	gm.RepoURLFunc = func(slug string) string { return bare }
+
+	wk, err := worker.New(worker.Options{
+		WorkerID:          "devbox-1",
+		CoordinatorURL:    "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/worker",
+		Token:             "wk-tok",
+		WorkRoot:          workRoot,
+		Tags:              []string{"devbox"},
+		MaxConcurrentRuns: maxConcurrent,
+		Git:               gm,
+		Harnesses:         map[string]harness.Harness{fh.Name(): fh},
+	})
+	if err != nil {
+		t.Fatalf("worker.New: %v", err)
+	}
+
+	wkCtx, cancelWk := context.WithCancel(context.Background())
+	wkDone := make(chan error, 1)
+	go func() { wkDone <- wk.Run(wkCtx) }()
+	t.Cleanup(func() {
+		cancelWk()
+		<-wkDone
+	})
+
+	// Wait until worker is visible in /api/status.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := srv.Client().Get(srv.URL + "/api/status")
+		if err == nil {
+			var body [4096]byte
+			n, _ := resp.Body.Read(body[:])
+			resp.Body.Close()
+			if strings.Contains(string(body[:n]), `"devbox-1"`) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	return &e2eEnv{
+		t:           t,
+		tmpDir:      tmp,
+		bareRepo:    bare,
+		sim:         s,
+		cfg:         cfg,
+		coord:       coord,
+		coordServer: srv,
+		worker:      wk,
+		cancelWk:    cancelWk,
+		wkDone:      wkDone,
+	}
+}
+
+const singleRepoTOML = `
+default_harness = "agy"
+
+[repos.demo]
+github = "jimpo/demo"
+default_branch = "main"
+merge_policy = "pr"
+worker_tags = ["devbox"]
+`
+
+const multiRepoTOML = `
+default_harness = "agy"
+
+[repos.alpha]
+github = "jimpo/alpha"
+worker_tags = ["devbox"]
+[repos.alpha.routing]
+labels = ["alpha"]
+
+[repos.beta]
+github = "jimpo/beta"
+worker_tags = ["devbox"]
+[repos.beta.routing]
+projects = ["BetaProj"]
+`
+
+func TestRoutingPrecedenceAndTags(t *testing.T) {
+	cfg, err := config.Parse([]byte(multiRepoTOML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags := coordinator.ParseIssueTags("Please fix [repo=beta#release-1] [harness=codex] [model=gpt-6.2-sol]")
+	if tags.Repo != "beta" || tags.BaseBranch != "release-1" || tags.Harness != "codex" || tags.Model != "gpt-6.2-sol" {
+		t.Fatalf("unexpected tags: %+v", tags)
+	}
+
+	// Description tag wins over label.
+	repo, base, ok := coordinator.ResolveRepo(cfg, "", &linear.Issue{Labels: []string{"alpha"}}, tags)
+	if !ok || repo.Name != "beta" || base != "release-1" {
+		t.Fatalf("ResolveRepo tag = (%q, %q, %v)", repo.Name, base, ok)
+	}
+
+	// Existing repo is sticky and beats tags.
+	repo, _, ok = coordinator.ResolveRepo(cfg, "alpha", &linear.Issue{}, tags)
+	if !ok || repo.Name != "alpha" {
+		t.Fatalf("ResolveRepo sticky = (%q, %v)", repo.Name, ok)
+	}
+
+	// Ambiguous returns false.
+	if _, _, ok := coordinator.ResolveRepo(cfg, "", &linear.Issue{}, coordinator.IssueTags{}); ok {
+		t.Fatal("expected ambiguous repo resolution to return false")
+	}
+
+	// Stateless selection matching.
+	if r, ok := coordinator.MatchRepoSelection(cfg, "beta"); !ok || r.Name != "beta" {
+		t.Fatalf("MatchRepoSelection failed: %+v %v", r, ok)
+	}
+}
+
+func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
+	var seenEnv map[string]string
+	var seenPrompt string
+	var seenWorkDir string
+	var mu sync.Mutex
+
+	fh := &fakeHarness{
+		name: "agy",
+		run: func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) *fakeHandle {
+			mu.Lock()
+			seenEnv = req.Env
+			seenPrompt = req.Prompt
+			seenWorkDir = req.WorkDir
+			mu.Unlock()
+			return &fakeHandle{
+				waitFn: func() (harness.RunResult, error) {
+					emit(harness.NormalizedEvent{Kind: harness.EventText, Body: "Looking at README.md"})
+					emit(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "read_file", Parameter: "README.md"})
+					emit(harness.NormalizedEvent{Kind: harness.EventActionEnd, ToolName: "read_file", Parameter: "README.md", Body: "# demo"})
+					emit(harness.NormalizedEvent{Kind: harness.EventText, Body: "All done!"})
+					return harness.RunResult{HarnessSessionID: "agy-thread-1"}, nil
+				},
+			}
+		},
+	}
+
+	env := setupE2E(t, singleRepoTOML, 2, fh)
+	iss := env.sim.CreateIssue(sim.CreateIssueOpts{
+		Identifier:  "JIM-10",
+		Title:       "Add widget",
+		Description: "Implement widget carefully.",
+		StateType:   "backlog",
+	})
+
+	sessID, err := env.sim.DelegateIssue(iss.Identifier)
+	if err != nil {
+		t.Fatalf("DelegateIssue: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	acts, err := env.sim.WaitForActivity(ctx, sessID, func(list []sim.RecordedActivity) bool {
+		for _, a := range list {
+			if a.Content["type"] == "response" {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		t.Fatalf("WaitForActivity: %v (got %+v)", err, acts)
+	}
+
+	// Verify Issue transitioned from Backlog -> In Progress.
+	updated, _ := env.sim.GetIssue("JIM-10")
+	if updated.State.Type != "started" || updated.State.Name != "In Progress" {
+		t.Fatalf("expected In Progress after delegation, got %+v", updated.State)
+	}
+
+	// Verify 1-behind text buffering & ephemeral->final tool actions.
+	var types []string
+	var finalResp string
+	for _, a := range acts {
+		tp, _ := a.Content["type"].(string)
+		types = append(types, tp)
+		if tp == "response" {
+			finalResp, _ = a.Content["body"].(string)
+		}
+	}
+	if finalResp != "All done!" {
+		t.Fatalf("final response = %q, want 'All done!' (activities=%+v)", finalResp, acts)
+	}
+	// Must contain thought ("Looking at README.md"), action (ephemeral), action (final), response.
+	joined := strings.Join(types, ",")
+	if !strings.Contains(joined, "thought,action,action,response") {
+		t.Fatalf("unexpected activity sequence: %s", joined)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.HasPrefix(seenEnv["LINEAR_API_TOKEN"], "Bearer sim-token-") {
+		t.Fatalf("expected Bearer LINEAR_API_TOKEN, got %q", seenEnv["LINEAR_API_TOKEN"])
+	}
+	if seenEnv["FOREGENT_LINEAR_USER_ID"] != env.sim.AppUserID {
+		t.Fatalf("expected FOREGENT_LINEAR_USER_ID=%q, got %q", env.sim.AppUserID, seenEnv["FOREGENT_LINEAR_USER_ID"])
+	}
+	if !strings.Contains(seenPrompt, "JIM-10") || !strings.Contains(seenPrompt, "FOREGENT.md") {
+		t.Fatalf("prompt missing expected sections: %s", seenPrompt)
+	}
+	if _, err := os.Stat(filepath.Join(seenWorkDir, "README.md")); err != nil {
+		t.Fatalf("worktree missing README.md: %v", err)
+	}
+}
+
+func TestE2E_RepoSelectElicitation(t *testing.T) {
+	fh := &fakeHarness{
+		name: "agy",
+		run: func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) *fakeHandle {
+			return &fakeHandle{
+				waitFn: func() (harness.RunResult, error) {
+					return harness.RunResult{HarnessSessionID: "t1", FinalText: "Ran on selected repo"}, nil
+				},
+			}
+		},
+	}
+
+	env := setupE2E(t, multiRepoTOML, 2, fh)
+	iss := env.sim.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-20", Title: "Ambiguous"})
+	sessID, err := env.sim.DelegateIssue(iss.Identifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = env.sim.WaitForActivity(ctx, sessID, func(list []sim.RecordedActivity) bool {
+		for _, a := range list {
+			if a.Content["type"] == "elicitation" && a.Signal == "select" {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		t.Fatalf("expected select elicitation: %v", err)
+	}
+
+	if err := env.sim.PromptSession(sessID, "alpha"); err != nil {
+		t.Fatal(err)
+	}
+
+	acts, err := env.sim.WaitForActivity(ctx, sessID, func(list []sim.RecordedActivity) bool {
+		for _, a := range list {
+			if a.Content["type"] == "response" {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		t.Fatalf("expected response after repo selection: %v (%+v)", err, acts)
+	}
+}
+
+func TestE2E_SteerRejectedFallsBackToFollowUpTurn(t *testing.T) {
+	var mu sync.Mutex
+	turnNum := 0
+	var secondResumeID string
+	var secondPrompt string
+	turn1Started := make(chan struct{})
+	releaseTurn1 := make(chan struct{})
+
+	fh := &fakeHarness{
+		name: "agy",
+		run: func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) *fakeHandle {
+			mu.Lock()
+			turnNum++
+			n := turnNum
+			if n == 2 {
+				secondResumeID = req.ResumeSessionID
+				secondPrompt = req.Prompt
+			}
+			mu.Unlock()
+
+			if n == 1 {
+				close(turn1Started)
+				return &fakeHandle{
+					steerFn: func(ctx context.Context, msg string) error {
+						return os.ErrClosed // reject steer -> Coordinator must queue follow-up!
+					},
+					waitFn: func() (harness.RunResult, error) {
+						<-releaseTurn1
+						return harness.RunResult{HarnessSessionID: "thread-xyz", FinalText: "Turn 1 done"}, nil
+					},
+				}
+			}
+			return &fakeHandle{
+				waitFn: func() (harness.RunResult, error) {
+					return harness.RunResult{HarnessSessionID: "thread-xyz", FinalText: "Turn 2 handled steer"}, nil
+				},
+			}
+		},
+	}
+
+	env := setupE2E(t, singleRepoTOML, 2, fh)
+	iss := env.sim.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-30", Title: "Steer fallback"})
+	sessID, err := env.sim.DelegateIssue(iss.Identifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	<-turn1Started
+	if err := env.sim.PromptSession(sessID, "Also check edge case B"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(releaseTurn1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = env.sim.WaitForActivity(ctx, sessID, func(list []sim.RecordedActivity) bool {
+		for _, a := range list {
+			if a.Content["type"] == "response" && a.Content["body"] == "Turn 2 handled steer" {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		t.Fatalf("expected follow-up Turn 2 response: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if secondResumeID != "thread-xyz" {
+		t.Fatalf("second turn ResumeSessionID = %q, want thread-xyz", secondResumeID)
+	}
+	if !strings.Contains(secondPrompt, "Also check edge case B") {
+		t.Fatalf("second turn prompt missing steer text: %q", secondPrompt)
+	}
+}
+
+func TestE2E_DirectPushAppDoneDefersCleanupUntilTurnDone(t *testing.T) {
+	turnStarted := make(chan struct{})
+	releaseTurn := make(chan struct{})
+	stoppedCalled := false
+	var mu sync.Mutex
+
+	fh := &fakeHarness{
+		name: "agy",
+		run: func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) *fakeHandle {
+			close(turnStarted)
+			return &fakeHandle{
+				stopFn: func(ctx context.Context) error {
+					mu.Lock()
+					stoppedCalled = true
+					mu.Unlock()
+					return nil
+				},
+				waitFn: func() (harness.RunResult, error) {
+					<-releaseTurn
+					return harness.RunResult{HarnessSessionID: "dp-1", FinalText: "Pushed directly to main."}, nil
+				},
+			}
+		},
+	}
+
+	env := setupE2E(t, singleRepoTOML, 2, fh)
+	iss := env.sim.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-40", Title: "Direct push"})
+	sessID, err := env.sim.DelegateIssue(iss.Identifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-turnStarted
+
+	// Simulate agent itself calling `linearis issues update JIM-40 --state Done` BEFORE ending its Turn.
+	if err := env.sim.UpdateIssueState("JIM-40", "completed", env.sim.AppUserID); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	if stoppedCalled {
+		t.Fatal("app-authored Done must NOT stop the active Turn")
+	}
+	mu.Unlock()
+
+	// Worktree must still exist while Turn is running.
+	wtDir := filepath.Join(env.tmpDir, "workroot", "worktrees", "jimpo", "demo", "JIM-40")
+	if _, err := os.Stat(wtDir); err != nil {
+		t.Fatalf("worktree removed prematurely while Turn active: %v", err)
+	}
+
+	// Now let the Turn finish; final response must be posted AND THEN worktree cleaned up.
+	close(releaseTurn)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = env.sim.WaitForActivity(ctx, sessID, func(list []sim.RecordedActivity) bool {
+		for _, a := range list {
+			if a.Content["type"] == "response" && a.Content["body"] == "Pushed directly to main." {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		t.Fatalf("expected final response after deferred cleanup: %v", err)
+	}
+
+	// Wait briefly for cleanup_issue to remove the worktree.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(wtDir); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected worktree %s to be cleaned up after turn_done", wtDir)
+}
+
+func TestE2E_HumanCloseStopsActiveTurnImmediately(t *testing.T) {
+	turnStarted := make(chan struct{})
+	stopped := make(chan struct{})
+
+	fh := &fakeHarness{
+		name: "agy",
+		run: func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) *fakeHandle {
+			close(turnStarted)
+			return &fakeHandle{
+				stopFn: func(ctx context.Context) error {
+					close(stopped)
+					return nil
+				},
+				waitFn: func() (harness.RunResult, error) {
+					<-stopped
+					return harness.RunResult{HarnessSessionID: "hc-1", Interrupted: true}, nil
+				},
+			}
+		},
+	}
+
+	env := setupE2E(t, singleRepoTOML, 2, fh)
+	iss := env.sim.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-41", Title: "Human cancels"})
+	sessID, err := env.sim.DelegateIssue(iss.Identifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-turnStarted
+
+	// Human moves Issue to Canceled -> must stop immediately and post "Stopped.".
+	if err := env.sim.UpdateIssueState("JIM-41", "canceled", "human-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = env.sim.WaitForActivity(ctx, sessID, func(list []sim.RecordedActivity) bool {
+		for _, a := range list {
+			if a.Content["type"] == "response" && a.Content["body"] == "Stopped." {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		t.Fatalf("expected 'Stopped.' response on human cancel: %v", err)
+	}
+}
+
+func TestE2E_CoordinatorRestartUnackedReplayAndGraceWindow(t *testing.T) {
+	var mu sync.Mutex
+	turnNum := 0
+	turn1Started := make(chan struct{})
+	releaseTurn1 := make(chan struct{})
+
+	fh := &fakeHarness{
+		name: "agy",
+		run: func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) *fakeHandle {
+			mu.Lock()
+			turnNum++
+			n := turnNum
+			mu.Unlock()
+			if n == 1 {
+				close(turn1Started)
+				return &fakeHandle{
+					waitFn: func() (harness.RunResult, error) {
+						<-releaseTurn1
+						return harness.RunResult{HarnessSessionID: "survive-1", FinalText: "Finished while coordinator down"}, nil
+					},
+				}
+			}
+			return &fakeHandle{
+				waitFn: func() (harness.RunResult, error) {
+					return harness.RunResult{HarnessSessionID: "survive-1", FinalText: "Handled held prompt after restart"}, nil
+				},
+			}
+		},
+	}
+
+	tmp := t.TempDir()
+	bare, err := sim.InitBareGitRepo(tmp, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := config.Parse([]byte(singleRepoTOML))
+	s := sim.New("lin-sec", "gh-sec")
+	defer s.Close()
+
+	tp := linear.NewTokenProvider(s.URL(), "cid", "csec", nil)
+	lc := linear.NewClient(s.URL(), tp, nil)
+
+	// Coordinator #1 on a fixed local address? We can start Coordinator #1, close it,
+	// and point a fresh Worker or use a proxy/listener reuse. Simplest: restart Coordinator
+	// on the exact same TCP port!
+	coord1 := coordinator.New(coordinator.Options{
+		Config:              cfg,
+		LinearClient:        lc,
+		LinearWebhookSecret: "lin-sec",
+		WorkerTokens:        []string{"wk-tok"},
+		StartupGrace:        3 * time.Second,
+	})
+	srv1 := httptest.NewServer(coord1.Handler())
+	addr := srv1.Listener.Addr().String()
+	s.CoordinatorURL = srv1.URL
+
+	workRoot := filepath.Join(tmp, "workroot")
+	gm := worker.NewGitManager(workRoot, "")
+	gm.RepoURLFunc = func(slug string) string { return bare }
+
+	wk, err := worker.New(worker.Options{
+		WorkerID:          "devbox-1",
+		CoordinatorURL:    "ws://" + addr + "/ws/worker",
+		Token:             "wk-tok",
+		WorkRoot:          workRoot,
+		Tags:              []string{"devbox"},
+		MaxConcurrentRuns: 2,
+		Git:               gm,
+		Harnesses:         map[string]harness.Harness{"agy": fh},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wkCtx, cancelWk := context.WithCancel(context.Background())
+	wkDone := make(chan error, 1)
+	go func() { wkDone <- wk.Run(wkCtx) }()
+	defer func() {
+		cancelWk()
+		<-wkDone
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+
+	iss := envSimCreate(s, "JIM-50")
+	sessID, err := s.DelegateIssue(iss.Identifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-turn1Started
+
+	// Shut down Coordinator #1 while Turn 1 is still running!
+	coord1.Close()
+	srv1.Close()
+
+	// Finish Turn 1 while Coordinator is completely down -> TurnDone stays unacked in Worker.
+	close(releaseTurn1)
+	time.Sleep(100 * time.Millisecond)
+
+	// Boot Coordinator #2 on the exact same address.
+	coord2 := coordinator.New(coordinator.Options{
+		Config:              cfg,
+		LinearClient:        lc,
+		LinearWebhookSecret: "lin-sec",
+		WorkerTokens:        []string{"wk-tok"},
+		StartupGrace:        3 * time.Second,
+	})
+	srv2 := httptest.NewUnstartedServer(coord2.Handler())
+	ln, err := listenSameAddr(addr)
+	if err != nil {
+		t.Fatalf("re-listen %s: %v", addr, err)
+	}
+	srv2.Listener = ln
+	srv2.Start()
+	defer srv2.Close()
+	s.CoordinatorURL = srv2.URL
+
+	// Immediately send a prompted reply to Coordinator #2 BEFORE Worker reconnects (startup grace).
+	if err := s.PromptSession(sessID, "Follow up during grace window"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Worker reconnects -> register delivers unacked TurnDone ("Finished while coordinator down")
+	// AND Coordinator #2 replays the held prompt into Turn 2 ("Handled held prompt after restart")!
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	acts, err := s.WaitForActivity(ctx, sessID, func(list []sim.RecordedActivity) bool {
+		has1, has2 := false, false
+		for _, a := range list {
+			if a.Content["type"] == "response" && a.Content["body"] == "Finished while coordinator down" {
+				has1 = true
+			}
+			if a.Content["type"] == "response" && a.Content["body"] == "Handled held prompt after restart" {
+				has2 = true
+			}
+		}
+		return has1 && has2
+	})
+	if err != nil {
+		t.Fatalf("expected both unacked Turn 1 response and Turn 2 grace-window response: %v (acts=%+v)", err, acts)
+	}
+}
+
+func envSimCreate(s *sim.Sim, key string) linear.Issue {
+	return s.CreateIssue(sim.CreateIssueOpts{Identifier: key, Title: "Test " + key})
+}
+
+func listenSameAddr(addr string) (net.Listener, error) {
+	return net.Listen("tcp", addr)
+}

@@ -1,0 +1,462 @@
+package linear
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Client calls Linear's GraphQL API using a TokenProvider with single-retry 401 refresh.
+type Client struct {
+	apiURL     string
+	tokens     *TokenProvider
+	httpClient *http.Client
+
+	viewerMu sync.Mutex
+	viewerID string
+}
+
+// NewClient creates a Linear GraphQL client.
+func NewClient(apiURL string, tokens *TokenProvider, httpClient *http.Client) *Client {
+	if apiURL == "" {
+		apiURL = DefaultAPIURL
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 20 * time.Second}
+	}
+	return &Client{
+		apiURL:     strings.TrimRight(apiURL, "/"),
+		tokens:     tokens,
+		httpClient: httpClient,
+	}
+}
+
+// BearerToken returns the raw OAuth access token (for injecting into Turn env).
+func (c *Client) BearerToken(ctx context.Context) (string, error) {
+	return c.tokens.Token(ctx)
+}
+
+// WorkflowState models a Linear team workflow state.
+type WorkflowState struct {
+	ID       string  `json:"id"`
+	Name     string  `json:"name"`
+	Type     string  `json:"type"`
+	Position float64 `json:"position"`
+}
+
+// Comment models a Linear Issue comment.
+type Comment struct {
+	ID        string `json:"id"`
+	Body      string `json:"body"`
+	CreatedAt string `json:"createdAt"`
+	Author    string `json:"author"`
+	ParentID  string `json:"parentId,omitempty"`
+}
+
+// Attachment models a Linear Issue attachment (e.g. linked PR or file).
+type Attachment struct {
+	Title string `json:"title"`
+	URL   string `json:"url"`
+}
+
+// IssueSummary is a compact parent/child reference on an Issue.
+type IssueSummary struct {
+	ID         string `json:"id"`
+	Identifier string `json:"identifier"`
+	Title      string `json:"title,omitempty"`
+	BranchName string `json:"branchName,omitempty"`
+	StateName  string `json:"stateName,omitempty"`
+	StateType  string `json:"stateType,omitempty"`
+}
+
+// Issue is the hydrated Linear Issue snapshot used for routing and prompts.
+type Issue struct {
+	ID          string          `json:"id"`
+	Identifier  string          `json:"identifier"`
+	Title       string          `json:"title"`
+	Description string          `json:"description"`
+	URL         string          `json:"url"`
+	BranchName  string          `json:"branchName"`
+	State       WorkflowState   `json:"state"`
+	TeamID      string          `json:"teamId"`
+	TeamKey     string          `json:"teamKey"`
+	TeamStates  []WorkflowState `json:"teamStates,omitempty"`
+	ProjectName string          `json:"projectName,omitempty"`
+	Labels      []string        `json:"labels,omitempty"`
+	Parent      *IssueSummary   `json:"parent,omitempty"`
+	Children    []IssueSummary  `json:"children,omitempty"`
+	Comments    []Comment       `json:"comments,omitempty"`
+	Attachments []Attachment    `json:"attachments,omitempty"`
+}
+
+// ActivityInput is the payload for Linear's agentActivityCreate mutation.
+type ActivityInput struct {
+	AgentSessionID string         `json:"agentSessionId"`
+	Content        map[string]any `json:"content"`
+	Ephemeral      *bool          `json:"ephemeral,omitempty"`
+	Signal         string         `json:"signal,omitempty"`
+	SignalMetadata map[string]any `json:"signalMetadata,omitempty"`
+}
+
+// GraphQL executes a GraphQL request with automatic 401 refresh and single retry.
+func (c *Client) GraphQL(ctx context.Context, query string, variables map[string]any, out any) error {
+	tok, err := c.tokens.Token(ctx)
+	if err != nil {
+		return err
+	}
+	status, body, err := c.doGraphQL(ctx, tok, query, variables)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusUnauthorized {
+		tok, err = c.tokens.RefreshAfter401(ctx, tok)
+		if err != nil {
+			return fmt.Errorf("refresh after 401: %w", err)
+		}
+		status, body, err = c.doGraphQL(ctx, tok, query, variables)
+		if err != nil {
+			return err
+		}
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("linear graphql HTTP %d: %s", status, strings.TrimSpace(string(body)))
+	}
+	var env struct {
+		Data   json.RawMessage `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return fmt.Errorf("decode linear graphql response: %w", err)
+	}
+	if len(env.Errors) > 0 {
+		msgs := make([]string, len(env.Errors))
+		for i, e := range env.Errors {
+			msgs[i] = e.Message
+		}
+		return fmt.Errorf("linear graphql error: %s", strings.Join(msgs, "; "))
+	}
+	if out != nil && len(env.Data) > 0 {
+		if err := json.Unmarshal(env.Data, out); err != nil {
+			return fmt.Errorf("decode linear graphql data: %w", err)
+		}
+	}
+	return nil
+}
+
+func (c *Client) doGraphQL(ctx context.Context, tok, query string, variables map[string]any) (int, []byte, error) {
+	payload, err := json.Marshal(map[string]any{
+		"query":     query,
+		"variables": variables,
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiURL+"/graphql", bytes.NewReader(payload))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("post linear graphql: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return 0, nil, fmt.Errorf("read linear graphql body: %w", err)
+	}
+	return resp.StatusCode, body, nil
+}
+
+// ViewerID fetches and caches the authenticated app's Linear user ID (viewer.id).
+func (c *Client) ViewerID(ctx context.Context) (string, error) {
+	c.viewerMu.Lock()
+	if c.viewerID != "" {
+		id := c.viewerID
+		c.viewerMu.Unlock()
+		return id, nil
+	}
+	c.viewerMu.Unlock()
+
+	var resp struct {
+		Viewer struct {
+			ID string `json:"id"`
+		} `json:"viewer"`
+	}
+	if err := c.GraphQL(ctx, `query Viewer { viewer { id } }`, nil, &resp); err != nil {
+		return "", err
+	}
+	if resp.Viewer.ID == "" {
+		return "", fmt.Errorf("linear viewer.id is empty")
+	}
+	c.viewerMu.Lock()
+	c.viewerID = resp.Viewer.ID
+	c.viewerMu.Unlock()
+	return resp.Viewer.ID, nil
+}
+
+const fetchIssueQuery = `
+query FetchIssue($id: String!) {
+  issue(id: $id) {
+    id
+    identifier
+    title
+    description
+    url
+    branchName
+    state { id name type position }
+    team {
+      id
+      key
+      states { nodes { id name type position } }
+    }
+    project { name }
+    labels { nodes { name } }
+    parent { id identifier title branchName state { name type } }
+    children(first: 25) { nodes { id identifier title branchName state { name type } } }
+    comments(first: 30) {
+      nodes {
+        id
+        body
+        createdAt
+        user { name }
+        parent { id }
+      }
+    }
+    attachments(first: 20) {
+      nodes { title url }
+    }
+  }
+}
+`
+
+// FetchIssue hydrates a Linear Issue by UUID or identifier (e.g. "JIM-42").
+func (c *Client) FetchIssue(ctx context.Context, idOrKey string) (*Issue, error) {
+	var raw struct {
+		Issue *struct {
+			ID          string        `json:"id"`
+			Identifier  string        `json:"identifier"`
+			Title       string        `json:"title"`
+			Description string        `json:"description"`
+			URL         string        `json:"url"`
+			BranchName  string        `json:"branchName"`
+			State       WorkflowState `json:"state"`
+			Team        struct {
+				ID     string `json:"id"`
+				Key    string `json:"key"`
+				States struct {
+					Nodes []WorkflowState `json:"nodes"`
+				} `json:"states"`
+			} `json:"team"`
+			Project *struct {
+				Name string `json:"name"`
+			} `json:"project"`
+			Labels struct {
+				Nodes []struct {
+					Name string `json:"name"`
+				} `json:"nodes"`
+			} `json:"labels"`
+			Parent *struct {
+				ID         string `json:"id"`
+				Identifier string `json:"identifier"`
+				Title      string `json:"title"`
+				BranchName string `json:"branchName"`
+				State      struct {
+					Name string `json:"name"`
+					Type string `json:"type"`
+				} `json:"state"`
+			} `json:"parent"`
+			Children struct {
+				Nodes []struct {
+					ID         string `json:"id"`
+					Identifier string `json:"identifier"`
+					Title      string `json:"title"`
+					BranchName string `json:"branchName"`
+					State      struct {
+						Name string `json:"name"`
+						Type string `json:"type"`
+					} `json:"state"`
+				} `json:"nodes"`
+			} `json:"children"`
+			Comments struct {
+				Nodes []struct {
+					ID        string `json:"id"`
+					Body      string `json:"body"`
+					CreatedAt string `json:"createdAt"`
+					User      *struct {
+						Name string `json:"name"`
+					} `json:"user"`
+					Parent *struct {
+						ID string `json:"id"`
+					} `json:"parent"`
+				} `json:"nodes"`
+			} `json:"comments"`
+			Attachments struct {
+				Nodes []Attachment `json:"nodes"`
+			} `json:"attachments"`
+		} `json:"issue"`
+	}
+	if err := c.GraphQL(ctx, fetchIssueQuery, map[string]any{"id": idOrKey}, &raw); err != nil {
+		return nil, err
+	}
+	if raw.Issue == nil {
+		return nil, fmt.Errorf("linear issue %q not found", idOrKey)
+	}
+	ri := raw.Issue
+	issue := &Issue{
+		ID:          ri.ID,
+		Identifier:  ri.Identifier,
+		Title:       ri.Title,
+		Description: ri.Description,
+		URL:         ri.URL,
+		BranchName:  ri.BranchName,
+		State:       ri.State,
+		TeamID:      ri.Team.ID,
+		TeamKey:     ri.Team.Key,
+		TeamStates:  ri.Team.States.Nodes,
+		Attachments: ri.Attachments.Nodes,
+	}
+	if ri.Project != nil {
+		issue.ProjectName = ri.Project.Name
+	}
+	for _, l := range ri.Labels.Nodes {
+		if l.Name != "" {
+			issue.Labels = append(issue.Labels, l.Name)
+		}
+	}
+	if ri.Parent != nil {
+		issue.Parent = &IssueSummary{
+			ID:         ri.Parent.ID,
+			Identifier: ri.Parent.Identifier,
+			Title:      ri.Parent.Title,
+			BranchName: ri.Parent.BranchName,
+			StateName:  ri.Parent.State.Name,
+			StateType:  ri.Parent.State.Type,
+		}
+	}
+	for _, ch := range ri.Children.Nodes {
+		issue.Children = append(issue.Children, IssueSummary{
+			ID:         ch.ID,
+			Identifier: ch.Identifier,
+			Title:      ch.Title,
+			BranchName: ch.BranchName,
+			StateName:  ch.State.Name,
+			StateType:  ch.State.Type,
+		})
+	}
+	for _, cm := range ri.Comments.Nodes {
+		author := ""
+		if cm.User != nil {
+			author = cm.User.Name
+		}
+		parentID := ""
+		if cm.Parent != nil {
+			parentID = cm.Parent.ID
+		}
+		issue.Comments = append(issue.Comments, Comment{
+			ID:        cm.ID,
+			Body:      cm.Body,
+			CreatedAt: cm.CreatedAt,
+			Author:    author,
+			ParentID:  parentID,
+		})
+	}
+	return issue, nil
+}
+
+// FirstStartedState returns the lowest-position workflow state with type == "started".
+func FirstStartedState(states []WorkflowState) (WorkflowState, bool) {
+	var started []WorkflowState
+	for _, s := range states {
+		if s.Type == "started" {
+			started = append(started, s)
+		}
+	}
+	if len(started) == 0 {
+		return WorkflowState{}, false
+	}
+	sort.Slice(started, func(i, j int) bool {
+		if started[i].Position != started[j].Position {
+			return started[i].Position < started[j].Position
+		}
+		return started[i].Name < started[j].Name
+	})
+	return started[0], true
+}
+
+// IsPreStartedState reports whether a workflow state type is eligible to be moved
+// to "started" on delegation.
+func IsPreStartedState(stateType string) bool {
+	switch stateType {
+	case "triage", "backlog", "unstarted":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTerminalState reports whether a workflow state type is terminal.
+func IsTerminalState(stateType string) bool {
+	return stateType == "completed" || stateType == "canceled"
+}
+
+// UpdateIssueState moves an Issue to stateID.
+func (c *Client) UpdateIssueState(ctx context.Context, issueID, stateID string) error {
+	var resp struct {
+		IssueUpdate struct {
+			Success bool `json:"success"`
+		} `json:"issueUpdate"`
+	}
+	err := c.GraphQL(ctx, `
+mutation UpdateIssueState($id: String!, $stateId: String!) {
+  issueUpdate(id: $id, input: { stateId: $stateId }) { success }
+}`, map[string]any{"id": issueID, "stateId": stateID}, &resp)
+	if err != nil {
+		return err
+	}
+	if !resp.IssueUpdate.Success {
+		return fmt.Errorf("issueUpdate(%s) returned success=false", issueID)
+	}
+	return nil
+}
+
+// CreateAgentActivity posts a single AgentActivity to Linear.
+func (c *Client) CreateAgentActivity(ctx context.Context, in ActivityInput) (string, error) {
+	var resp struct {
+		AgentActivityCreate struct {
+			Success       bool `json:"success"`
+			AgentActivity *struct {
+				ID string `json:"id"`
+			} `json:"agentActivity"`
+		} `json:"agentActivityCreate"`
+	}
+	err := c.GraphQL(ctx, `
+mutation CreateAgentActivity($input: AgentActivityCreateInput!) {
+  agentActivityCreate(input: $input) {
+    success
+    agentActivity { id }
+  }
+}`, map[string]any{"input": in}, &resp)
+	if err != nil {
+		return "", err
+	}
+	if !resp.AgentActivityCreate.Success {
+		return "", fmt.Errorf("agentActivityCreate returned success=false")
+	}
+	if resp.AgentActivityCreate.AgentActivity != nil {
+		return resp.AgentActivityCreate.AgentActivity.ID, nil
+	}
+	return "", nil
+}

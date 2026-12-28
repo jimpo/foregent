@@ -1,0 +1,136 @@
+package linear
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestWebhookVerifyTimestampAndDedupe(t *testing.T) {
+	secret := "test-secret"
+	body := []byte(`{"type":"AgentSessionEvent","action":"created"}`)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	sig := hex.EncodeToString(mac.Sum(nil))
+
+	if !VerifySignature(secret, body, sig) {
+		t.Fatal("expected valid signature")
+	}
+	if VerifySignature(secret, body, "deadbeef") {
+		t.Fatal("expected invalid signature rejection")
+	}
+
+	now := time.Unix(1700000000, 0)
+	if !ValidateTimestamp(now.Add(-6*time.Hour).UnixMilli(), now) {
+		t.Fatal("expected 6h retry timestamp to be accepted")
+	}
+	if ValidateTimestamp(now.Add(-8*time.Hour).UnixMilli(), now) {
+		t.Fatal("expected 8h old timestamp to be rejected")
+	}
+	if ValidateTimestamp(now.Add(10*time.Minute).UnixMilli(), now) {
+		t.Fatal("expected far-future timestamp to be rejected")
+	}
+
+	d := NewDeduper(2)
+	if d.SeenBefore("a") || d.SeenBefore("b") {
+		t.Fatal("fresh keys reported seen")
+	}
+	if !d.SeenBefore("a") {
+		t.Fatal("duplicate key not detected")
+	}
+	if d.SeenBefore("c") {
+		t.Fatal("third key should evict first, not collide")
+	}
+	if d.SeenBefore("a") {
+		t.Fatal("evicted key should no longer be seen")
+	}
+}
+
+func TestDelegationVsMentionAndStopSignal(t *testing.T) {
+	delegated := &WebhookAgentSession{
+		Comment: &WebhookComment{Body: "This thread is for an agent session"},
+	}
+	if delegated.IsMentionTriggered() {
+		t.Fatal("delegation marker misclassified as @mention")
+	}
+	mention := &WebhookAgentSession{
+		Comment: &WebhookComment{Body: "@foregent please check tests"},
+	}
+	if !mention.IsMentionTriggered() {
+		t.Fatal("@mention misclassified as delegation")
+	}
+
+	if !(&WebhookAgentActivity{Signal: "stop"}).IsStopSignal() {
+		t.Fatal("signal=stop not detected")
+	}
+	var stopBody WebhookAgentActivity
+	stopBody.Content.Body = "  STOP "
+	if !stopBody.IsStopSignal() {
+		t.Fatal("body=stop not detected")
+	}
+}
+
+func TestClient401RefreshAndSingleRetry(t *testing.T) {
+	var tokenCalls atomic.Int32
+	var gqlCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/token":
+			n := tokenCalls.Add(1)
+			tok := "tok-1"
+			if n > 1 {
+				tok = "tok-2"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": tok,
+				"expires_in":   3600 * 24 * 30,
+			})
+		case "/graphql":
+			gqlCalls.Add(1)
+			if r.Header.Get("Authorization") == "Bearer tok-1" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"viewer": map[string]any{"id": "app-user-1"}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	tp := NewTokenProvider(srv.URL, "cid", "csec", srv.Client())
+	client := NewClient(srv.URL, tp, srv.Client())
+
+	id, err := client.ViewerID(context.Background())
+	if err != nil {
+		t.Fatalf("ViewerID failed: %v", err)
+	}
+	if id != "app-user-1" {
+		t.Fatalf("ViewerID = %q, want app-user-1", id)
+	}
+	if tokenCalls.Load() != 2 || gqlCalls.Load() != 2 {
+		t.Fatalf("expected 2 token calls and 2 graphql calls, got %d and %d", tokenCalls.Load(), gqlCalls.Load())
+	}
+}
+
+func TestFirstStartedState(t *testing.T) {
+	states := []WorkflowState{
+		{ID: "s1", Name: "Backlog", Type: "backlog", Position: 0},
+		{ID: "s3", Name: "In Review", Type: "started", Position: 2},
+		{ID: "s2", Name: "In Progress", Type: "started", Position: 1},
+	}
+	got, ok := FirstStartedState(states)
+	if !ok || got.ID != "s2" {
+		t.Fatalf("FirstStartedState = %+v (%v), want s2", got, ok)
+	}
+}
