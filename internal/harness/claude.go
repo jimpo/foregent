@@ -5,13 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
-	"syscall"
-	"time"
 )
 
 // Claude adapts the Claude Code CLI (`claude`) via -p --input-format stream-json
@@ -49,87 +45,41 @@ func (c *Claude) Start(ctx context.Context, req RunRequest, emit func(Normalized
 		args = append(args, "--resume", req.ResumeSessionID)
 	}
 
-	cmd := exec.Command(c.Binary, args...)
-	cmd.Dir = req.WorkDir
-	cmd.Env = MergeEnv(req.Env)
-	ConfigureProcessGroup(cmd)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("claude stdin pipe: %w", err)
-	}
-	stdoutR, stdoutW := io.Pipe()
-	stderrR, stderrW := io.Pipe()
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrW
-
-	if err := cmd.Start(); err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		_ = stderrR.Close()
-		_ = stderrW.Close()
-		return nil, fmt.Errorf("start claude: %w", err)
-	}
-
-	var logFile *os.File
-	if req.RawLogPath != "" {
-		logFile, _ = os.OpenFile(req.RawLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	}
-
 	h := &claudeHandle{
-		cmd:          cmd,
-		stdin:        stdin,
-		stdinCh:      make(chan []byte, 32),
-		emit:         emit,
-		logFile:      logFile,
-		pendingTurns: 1,
-		done:         make(chan struct{}),
-		toolNames:    make(map[string]string),
-		toolParams:   make(map[string]string),
+		emit:       emit,
+		toolNames:  make(map[string]string),
+		toolParams: make(map[string]string),
 	}
+
+	proc, err := startStdioProc(c.Binary, args, req, h.handleLine, nil)
+	if err != nil {
+		return nil, err
+	}
+	h.proc = proc
 
 	line, err := encodeClaudeUserMessage(req.Prompt)
 	if err != nil {
-		_ = stdin.Close()
-		SignalProcessGroup(cmd, syscall.SIGKILL)
-		_ = cmd.Wait()
-		_ = stdoutW.Close()
-		_ = stderrW.Close()
-		_ = stdoutR.Close()
-		_ = stderrR.Close()
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		return nil, fmt.Errorf("encode initial claude prompt: %w", err)
+		return nil, proc.abortStartup(fmt.Errorf("encode initial claude prompt: %w", err))
 	}
-	h.stdinCh <- line
-
-	go h.stdinLoop()
-	go h.run(stdoutR, stdoutW, stderrR, stderrW)
+	if err := proc.sendLine(line); err != nil {
+		return nil, proc.abortStartup(fmt.Errorf("send initial claude prompt: %w", err))
+	}
 	return h, nil
 }
 
 type claudeHandle struct {
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	stdinCh chan []byte
-	emit    func(NormalizedEvent)
-	logFile *os.File
+	proc *stdioProc
+	emit func(NormalizedEvent)
 
-	mu           sync.Mutex
-	stdinClosed  bool
-	stopped      bool
-	pendingTurns int
-	sawResult    bool
-	sessionID    string
-	finalText    string
-	lastErr      string
-	interrupted  bool
-	toolNames    map[string]string
-	toolParams   map[string]string
-
-	done    chan struct{}
-	waitErr error
+	mu          sync.Mutex
+	stopped     bool
+	sawResult   bool
+	sessionID   string
+	finalText   string
+	lastErr     string
+	interrupted bool
+	toolNames   map[string]string
+	toolParams  map[string]string
 }
 
 func encodeClaudeUserMessage(content string) ([]byte, error) {
@@ -147,23 +97,6 @@ func encodeClaudeUserMessage(content string) ([]byte, error) {
 	return append(line, '\n'), nil
 }
 
-func (h *claudeHandle) stdinLoop() {
-	defer h.stdin.Close()
-	for line := range h.stdinCh {
-		if _, err := h.stdin.Write(line); err != nil {
-			return
-		}
-	}
-}
-
-func (h *claudeHandle) closeStdinLocked() {
-	if h.stdinClosed {
-		return
-	}
-	h.stdinClosed = true
-	close(h.stdinCh)
-}
-
 func (h *claudeHandle) Steer(_ context.Context, message string) error {
 	line, err := encodeClaudeUserMessage(message)
 	if err != nil {
@@ -171,31 +104,25 @@ func (h *claudeHandle) Steer(_ context.Context, message string) error {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.stdinClosed || h.stopped {
+	if h.stopped || h.sawResult || h.proc.isStdinClosed() {
 		return errSteerClosed
 	}
-	select {
-	case h.stdinCh <- line:
-		h.pendingTurns++
-		return nil
-	default:
-		return errSteerClosed
-	}
+	return h.proc.sendLine(line)
 }
 
 func (h *claudeHandle) Stop(_ context.Context) error {
 	h.mu.Lock()
 	h.stopped = true
 	h.interrupted = true
-	h.closeStdinLocked()
 	h.mu.Unlock()
-
-	StopProcessGroup(h.cmd, h.done, 5*time.Second)
+	h.proc.stop()
 	return nil
 }
 
 func (h *claudeHandle) Wait() (RunResult, error) {
-	<-h.done
+	<-h.proc.done
+	cmdErr, readErr := h.proc.errors()
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	res := RunResult{
@@ -206,89 +133,28 @@ func (h *claudeHandle) Wait() (RunResult, error) {
 	if h.interrupted {
 		return res, nil
 	}
-	if h.waitErr != nil {
-		return res, h.waitErr
-	}
-	if h.lastErr != "" {
-		return res, errors.New(h.lastErr)
-	}
-	return res, nil
-}
-
-func (h *claudeHandle) run(stdoutR *io.PipeReader, stdoutW *io.PipeWriter, stderrR *io.PipeReader, stderrW *io.PipeWriter) {
-	defer close(h.done)
-	defer func() {
-		if h.logFile != nil {
-			_ = h.logFile.Close()
-		}
-	}()
-
-	var stderrBuf strings.Builder
-	stderrDone := make(chan struct{})
-	go func() {
-		defer close(stderrDone)
-		_ = ReadLines(stderrR, func(line []byte) {
-			if stderrBuf.Len() < 4096 {
-				stderrBuf.Write(line)
-				stderrBuf.WriteByte('\n')
-			}
-		})
-	}()
-
-	stdoutDone := make(chan error, 1)
-	go func() {
-		stdoutDone <- ReadLines(stdoutR, func(line []byte) {
-			if h.logFile != nil {
-				_, _ = h.logFile.Write(line)
-				_, _ = h.logFile.Write([]byte{'\n'})
-			}
-			h.handleLine(line)
-		})
-	}()
-
-	cmdErr := h.cmd.Wait()
-	SignalProcessGroup(h.cmd, syscall.SIGKILL)
-
-	h.mu.Lock()
-	h.closeStdinLocked()
-	h.mu.Unlock()
-
-	_ = stdoutW.Close()
-	_ = stderrW.Close()
-	readErr := <-stdoutDone
-	<-stderrDone
-	_ = stdoutR.Close()
-	_ = stderrR.Close()
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.interrupted {
-		return
-	}
 	if readErr != nil {
-		h.waitErr = readErr
-		return
+		return res, readErr
 	}
-	if errors.Is(cmdErr, exec.ErrWaitDelay) && h.sawResult && h.lastErr == "" && h.pendingTurns <= 0 {
+	if errors.Is(cmdErr, exec.ErrWaitDelay) && h.sawResult && h.lastErr == "" {
 		cmdErr = nil
 	}
 	if cmdErr != nil {
 		if h.lastErr != "" {
-			h.waitErr = fmt.Errorf("%s (%w)", h.lastErr, cmdErr)
-		} else if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
-			h.waitErr = fmt.Errorf("claude exited: %w: %s", cmdErr, Truncate(msg, 400))
-		} else {
-			h.waitErr = fmt.Errorf("claude exited: %w", cmdErr)
+			return res, fmt.Errorf("%s (%w)", h.lastErr, cmdErr)
 		}
-		return
+		if stderr := h.proc.stderrSummary(); stderr != "" {
+			return res, fmt.Errorf("claude exited: %w: %s", cmdErr, Truncate(stderr, 400))
+		}
+		return res, fmt.Errorf("claude exited: %w", cmdErr)
+	}
+	if h.lastErr != "" {
+		return res, errors.New(h.lastErr)
 	}
 	if !h.sawResult {
-		h.waitErr = errors.New("claude exited without emitting a result event")
-		return
+		return res, errors.New("claude exited without emitting a result event")
 	}
-	if h.pendingTurns > 0 {
-		h.waitErr = fmt.Errorf("claude exited with %d unfinished turn(s)", h.pendingTurns)
-	}
+	return res, nil
 }
 
 type claudeContentBlock struct {
@@ -304,11 +170,12 @@ type claudeContentBlock struct {
 }
 
 type claudeEvent struct {
-	Type      string `json:"type"`
-	Subtype   string `json:"subtype"`
-	SessionID string `json:"session_id"`
-	IsError   bool   `json:"is_error"`
-	Result    string `json:"result"`
+	Type      string   `json:"type"`
+	Subtype   string   `json:"subtype"`
+	SessionID string   `json:"session_id"`
+	IsError   bool     `json:"is_error"`
+	Result    string   `json:"result"`
+	Errors    []string `json:"errors"`
 	Message   *struct {
 		Role    string               `json:"role"`
 		Content []claudeContentBlock `json:"content"`
@@ -380,25 +247,29 @@ func (h *claudeHandle) handleLine(line []byte) {
 			})
 		}
 	case "result":
+		// Claude can fold mid-tool steers into the active Turn and emit a single
+		// result for multiple stdin user messages (or emit a second result for an
+		// already-queued stdin message before EOF). Close stdin on the first result
+		// and keep reading stdout until exit so Wait() never hangs.
 		h.mu.Lock()
 		h.sawResult = true
 		if ev.Result != "" {
 			h.finalText = ev.Result
 		}
 		if ev.IsError || (ev.Subtype != "" && !strings.EqualFold(ev.Subtype, "success")) {
-			if ev.Result != "" {
+			switch {
+			case ev.Result != "":
 				h.lastErr = ev.Result
-			} else {
+			case len(ev.Errors) > 0:
+				h.lastErr = strings.Join(ev.Errors, "; ")
+			default:
 				h.lastErr = fmt.Sprintf("claude finished with subtype %q", ev.Subtype)
 			}
 		} else {
 			h.lastErr = ""
 		}
-		h.pendingTurns--
-		if h.pendingTurns <= 0 {
-			h.closeStdinLocked()
-		}
 		h.mu.Unlock()
+		h.proc.scheduleExitGrace()
 	}
 }
 

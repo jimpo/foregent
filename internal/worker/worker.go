@@ -588,7 +588,7 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		RawLogPath:      rawLogPath,
 	}, emit)
 	if err != nil {
-		if at.isStopped() {
+		if at.isStopped() || errors.Is(err, context.Canceled) || turnCtx.Err() != nil {
 			w.finishTurn(at, sess, protocol.StatusInterrupted, "", "")
 			return
 		}

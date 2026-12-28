@@ -5,13 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -35,52 +31,20 @@ func (c *Codex) Start(ctx context.Context, req RunRequest, emit func(NormalizedE
 		return nil, ctx.Err()
 	}
 
-	cmd := exec.Command(c.Binary, "app-server")
-	cmd.Dir = req.WorkDir
-	cmd.Env = MergeEnv(req.Env)
-	ConfigureProcessGroup(cmd)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("codex stdin pipe: %w", err)
-	}
-	stdoutR, stdoutW := io.Pipe()
-	stderrR, stderrW := io.Pipe()
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrW
-
-	if err := cmd.Start(); err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		_ = stderrR.Close()
-		_ = stderrW.Close()
-		return nil, fmt.Errorf("start codex app-server: %w", err)
-	}
-
-	var logFile *os.File
-	if req.RawLogPath != "" {
-		logFile, _ = os.OpenFile(req.RawLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	}
-
 	h := &codexHandle{
-		cmd:      cmd,
-		stdin:    stdin,
-		stdinCh:  make(chan []byte, 64),
 		emit:     emit,
-		logFile:  logFile,
 		pending:  make(map[int64]chan codexRPCResponse),
-		done:     make(chan struct{}),
 		turnDone: make(chan struct{}),
 	}
 
-	go h.stdinLoop()
-	go h.run(stdoutR, stdoutW, stderrR, stderrW)
-
-	// Perform initialize -> initialized -> thread/start (or thread/resume) -> turn/start.
-	if err := h.handshakeAndStart(ctx, req); err != nil {
-		_ = h.Stop(context.Background())
-		<-h.done
+	proc, err := startStdioProc(c.Binary, []string{"app-server"}, req, h.handleLine, h.closePending)
+	if err != nil {
 		return nil, err
+	}
+	h.proc = proc
+
+	if err := h.handshakeAndStart(ctx, req); err != nil {
+		return nil, proc.abortStartup(err)
 	}
 	return h, nil
 }
@@ -91,16 +55,11 @@ type codexRPCResponse struct {
 }
 
 type codexHandle struct {
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	stdinCh chan []byte
-	emit    func(NormalizedEvent)
-	logFile *os.File
-
+	proc   *stdioProc
+	emit   func(NormalizedEvent)
 	reqSeq atomic.Int64
 
 	mu           sync.Mutex
-	stdinClosed  bool
 	stopped      bool
 	interrupted  bool
 	threadID     string
@@ -112,8 +71,15 @@ type codexHandle struct {
 
 	turnDoneOnce sync.Once
 	turnDone     chan struct{}
-	done         chan struct{}
-	waitErr      error
+}
+
+func (h *codexHandle) closePending() {
+	h.mu.Lock()
+	for id, ch := range h.pending {
+		close(ch)
+		delete(h.pending, id)
+	}
+	h.mu.Unlock()
 }
 
 func (h *codexHandle) handshakeAndStart(ctx context.Context, req RunRequest) error {
@@ -196,26 +162,27 @@ func (h *codexHandle) call(ctx context.Context, method string, params any) (json
 	respCh := make(chan codexRPCResponse, 1)
 
 	h.mu.Lock()
-	if h.stdinClosed {
+	if h.proc.isStdinClosed() {
 		h.mu.Unlock()
 		return nil, errSteerClosed
 	}
 	h.pending[id] = respCh
 	h.mu.Unlock()
 
-	payload := map[string]any{
+	if err := h.sendJSON(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
 		"method":  method,
 		"params":  params,
-	}
-	if err := h.sendJSON(payload); err != nil {
+	}); err != nil {
 		h.mu.Lock()
 		delete(h.pending, id)
 		h.mu.Unlock()
 		return nil, err
 	}
 
+	// Rely on closePending() closing respCh on process exit instead of selecting on
+	// proc.done, so a buffered response is never lost to a race with exit.
 	select {
 	case resp, ok := <-respCh:
 		if !ok {
@@ -230,8 +197,6 @@ func (h *codexHandle) call(ctx context.Context, method string, params any) (json
 		delete(h.pending, id)
 		h.mu.Unlock()
 		return nil, ctx.Err()
-	case <-h.done:
-		return nil, errors.New("codex app-server exited")
 	}
 }
 
@@ -248,42 +213,14 @@ func (h *codexHandle) sendJSON(v any) error {
 	if err != nil {
 		return err
 	}
-	line = append(line, '\n')
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.stdinClosed {
-		return errSteerClosed
-	}
-	select {
-	case h.stdinCh <- line:
-		return nil
-	default:
-		return errSteerClosed
-	}
-}
-
-func (h *codexHandle) stdinLoop() {
-	defer h.stdin.Close()
-	for line := range h.stdinCh {
-		if _, err := h.stdin.Write(line); err != nil {
-			return
-		}
-	}
-}
-
-func (h *codexHandle) closeStdinLocked() {
-	if h.stdinClosed {
-		return
-	}
-	h.stdinClosed = true
-	close(h.stdinCh)
+	return h.proc.sendLine(append(line, '\n'))
 }
 
 func (h *codexHandle) Steer(ctx context.Context, message string) error {
 	h.mu.Lock()
 	threadID := h.threadID
 	turnID := h.activeTurnID
-	steerable := h.steerable && !h.stopped && !h.stdinClosed
+	steerable := h.steerable && !h.stopped && !h.proc.isStdinClosed()
 	h.mu.Unlock()
 
 	if !steerable || threadID == "" || turnID == "" {
@@ -318,16 +255,14 @@ func (h *codexHandle) Stop(ctx context.Context) error {
 		cancel()
 	}
 
-	h.mu.Lock()
-	h.closeStdinLocked()
-	h.mu.Unlock()
-
-	StopProcessGroup(h.cmd, h.done, 5*time.Second)
+	h.proc.stop()
 	return nil
 }
 
 func (h *codexHandle) Wait() (RunResult, error) {
-	<-h.done
+	<-h.proc.done
+	cmdErr, readErr := h.proc.errors()
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	res := RunResult{
@@ -338,99 +273,27 @@ func (h *codexHandle) Wait() (RunResult, error) {
 	if h.interrupted {
 		return res, nil
 	}
-	if h.waitErr != nil {
-		return res, h.waitErr
+	if readErr != nil {
+		return res, readErr
+	}
+	select {
+	case <-h.turnDone:
+		if h.lastErr != "" {
+			return res, errors.New(h.lastErr)
+		}
+		return res, nil
+	default:
 	}
 	if h.lastErr != "" {
 		return res, errors.New(h.lastErr)
 	}
-	return res, nil
-}
-
-func (h *codexHandle) run(stdoutR *io.PipeReader, stdoutW *io.PipeWriter, stderrR *io.PipeReader, stderrW *io.PipeWriter) {
-	defer close(h.done)
-	defer func() {
-		if h.logFile != nil {
-			_ = h.logFile.Close()
-		}
-		h.mu.Lock()
-		for id, ch := range h.pending {
-			close(ch)
-			delete(h.pending, id)
-		}
-		h.mu.Unlock()
-	}()
-
-	var stderrBuf strings.Builder
-	stderrDone := make(chan struct{})
-	go func() {
-		defer close(stderrDone)
-		_ = ReadLines(stderrR, func(line []byte) {
-			if stderrBuf.Len() < 4096 {
-				stderrBuf.Write(line)
-				stderrBuf.WriteByte('\n')
-			}
-		})
-	}()
-
-	stdoutDone := make(chan error, 1)
-	go func() {
-		stdoutDone <- ReadLines(stdoutR, func(line []byte) {
-			if h.logFile != nil {
-				_, _ = h.logFile.Write(line)
-				_, _ = h.logFile.Write([]byte{'\n'})
-			}
-			h.handleLine(line)
-		})
-	}()
-
-	cmdErr := h.cmd.Wait()
-	SignalProcessGroup(h.cmd, syscall.SIGKILL)
-
-	h.mu.Lock()
-	h.closeStdinLocked()
-	h.mu.Unlock()
-
-	_ = stdoutW.Close()
-	_ = stderrW.Close()
-	readErr := <-stdoutDone
-	<-stderrDone
-	_ = stdoutR.Close()
-	_ = stderrR.Close()
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.interrupted {
-		return
-	}
-	if readErr != nil {
-		h.waitErr = readErr
-		return
-	}
-	// Closing stdin after turn/completed causes app-server to exit cleanly.
-	select {
-	case <-h.turnDone:
-		if errors.Is(cmdErr, exec.ErrWaitDelay) && h.lastErr == "" {
-			return
-		}
-		if cmdErr != nil && h.lastErr == "" {
-			// Clean EOF shutdown on app-server after turn/completed.
-			return
-		}
-		return
-	default:
-	}
 	if cmdErr != nil {
-		if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
-			h.waitErr = fmt.Errorf("codex app-server exited: %w: %s", cmdErr, Truncate(msg, 400))
-		} else {
-			h.waitErr = fmt.Errorf("codex app-server exited: %w", cmdErr)
+		if stderr := h.proc.stderrSummary(); stderr != "" {
+			return res, fmt.Errorf("codex app-server exited: %w: %s", cmdErr, Truncate(stderr, 400))
 		}
-		return
+		return res, fmt.Errorf("codex app-server exited: %w", cmdErr)
 	}
-	if h.lastErr == "" {
-		h.waitErr = errors.New("codex app-server exited before turn/completed")
-	}
+	return res, errors.New("codex app-server exited before turn/completed")
 }
 
 type codexWireMessage struct {
@@ -452,7 +315,6 @@ func (h *codexHandle) handleLine(line []byte) {
 
 	hasID := len(msg.ID) > 0 && string(msg.ID) != "null"
 
-	// 1. Response to one of our requests (has id, no method).
 	if hasID && msg.Method == "" {
 		var id int64
 		if err := json.Unmarshal(msg.ID, &id); err == nil {
@@ -471,36 +333,44 @@ func (h *codexHandle) handleLine(line []byte) {
 		return
 	}
 
-	// 2. Server-initiated request (has BOTH id and method) — MUST answer every
-	// server request so the app-server Turn never hangs.
 	if hasID && msg.Method != "" {
 		h.replyServerRequest(msg.ID, msg.Method)
 		return
 	}
 
-	// 3. Server notification (method only).
 	h.handleNotification(msg.Method, msg.Params)
 }
 
 func (h *codexHandle) replyServerRequest(rawID json.RawMessage, method string) {
-	lower := strings.ToLower(method)
-	var result any
-	switch {
-	case strings.Contains(lower, "auth"):
-		result = map[string]any{"chatgptAuthToken": nil}
-	case method == "item/permissions/requestApproval":
-		result = map[string]any{"permissions": map[string]any{}, "scope": "turn"}
-	case method == "mcpServer/elicitation/request":
-		result = map[string]any{"action": "decline"}
-	case method == "item/tool/requestUserInput":
-		result = map[string]any{"answers": map[string]any{}}
-	case strings.Contains(lower, "approval"):
-		result = map[string]any{"decision": "accept"}
-	default:
-		result = map[string]any{}
-	}
 	var id any
 	_ = json.Unmarshal(rawID, &id)
+
+	var result any
+	switch method {
+	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
+		result = map[string]any{"decision": "accept"}
+	case "execCommandApproval", "applyPatchApproval":
+		result = map[string]any{"decision": "approved"}
+	case "item/permissions/requestApproval":
+		result = map[string]any{"permissions": map[string]any{}, "scope": "turn"}
+	case "mcpServer/elicitation/request":
+		result = map[string]any{"action": "decline"}
+	case "item/tool/requestUserInput":
+		result = map[string]any{"answers": map[string]any{}}
+	default:
+		// Reply with JSON-RPC Method Not Found so unsupported server requests never hang
+		// or receive schema-invalid empty objects.
+		_ = h.sendJSON(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"error": map[string]any{
+				"code":    -32601,
+				"message": "unsupported server request: " + method,
+			},
+		})
+		return
+	}
+
 	_ = h.sendJSON(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
@@ -509,6 +379,19 @@ func (h *codexHandle) replyServerRequest(rawID json.RawMessage, method string) {
 }
 
 func (h *codexHandle) handleNotification(method string, params json.RawMessage) {
+	// Filter notifications by threadId so subagent threads sharing the app-server
+	// connection never overwrite activeTurnID, finalText, or terminate the parent Turn.
+	var meta struct {
+		ThreadID string `json:"threadId"`
+	}
+	_ = json.Unmarshal(params, &meta)
+	h.mu.Lock()
+	myThread := h.threadID
+	h.mu.Unlock()
+	if meta.ThreadID != "" && myThread != "" && meta.ThreadID != myThread {
+		return
+	}
+
 	switch method {
 	case "turn/started":
 		var p struct {
@@ -554,9 +437,9 @@ func (h *codexHandle) handleNotification(method string, params json.RawMessage) 
 				}
 			}
 		}
-		h.closeStdinLocked()
 		h.mu.Unlock()
 		h.turnDoneOnce.Do(func() { close(h.turnDone) })
+		h.proc.scheduleExitGrace()
 	}
 }
 
@@ -569,6 +452,7 @@ func (h *codexHandle) handleItem(params json.RawMessage, completed bool) {
 			ID               string          `json:"id"`
 			Type             string          `json:"type"`
 			Text             string          `json:"text"`
+			Summary          []string        `json:"summary"`
 			Command          string          `json:"command"`
 			AggregatedOutput string          `json:"aggregatedOutput"`
 			Status           string          `json:"status"`
@@ -577,8 +461,8 @@ func (h *codexHandle) handleItem(params json.RawMessage, completed bool) {
 			Arguments        json.RawMessage `json:"arguments"`
 			Query            string          `json:"query"`
 			Changes          []struct {
-				Path string `json:"path"`
-				Kind string `json:"kind"`
+				Path string          `json:"path"`
+				Kind json.RawMessage `json:"kind"`
 			} `json:"changes"`
 			Error *struct {
 				Message string `json:"message"`
@@ -600,6 +484,13 @@ func (h *codexHandle) handleItem(params json.RawMessage, completed bool) {
 				h.emit(NormalizedEvent{Kind: EventText, Body: it.Text})
 			}
 		}
+	case "reasoning":
+		if completed && h.emit != nil && len(it.Summary) > 0 {
+			joined := strings.TrimSpace(strings.Join(it.Summary, "\n"))
+			if joined != "" {
+				h.emit(NormalizedEvent{Kind: EventThought, Body: joined})
+			}
+		}
 	case "commandExecution":
 		if h.emit == nil {
 			return
@@ -615,7 +506,7 @@ func (h *codexHandle) handleItem(params json.RawMessage, completed bool) {
 		}
 		var paths []string
 		for _, ch := range it.Changes {
-			paths = append(paths, ch.Kind+" "+ch.Path)
+			paths = append(paths, extractCodexChangeKind(ch.Kind)+" "+ch.Path)
 		}
 		summary := strings.Join(paths, ", ")
 		if !completed {
@@ -651,4 +542,18 @@ func (h *codexHandle) handleItem(params json.RawMessage, completed bool) {
 			h.emit(NormalizedEvent{Kind: EventActionEnd, ToolName: "WebSearch", ToolCallID: it.ID, Parameter: Truncate(it.Query, DefaultOutputLimit), Body: "done"})
 		}
 	}
+}
+
+func extractCodexChangeKind(raw json.RawMessage) string {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil && s != "" {
+		return s
+	}
+	var obj struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil && obj.Type != "" {
+		return obj.Type
+	}
+	return "update"
 }

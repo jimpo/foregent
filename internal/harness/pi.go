@@ -5,13 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -46,76 +42,42 @@ func (p *Pi) Start(ctx context.Context, req RunRequest, emit func(NormalizedEven
 		args = append(args, "--session", req.ResumeSessionID)
 	}
 
-	cmd := exec.Command(p.Binary, args...)
-	cmd.Dir = req.WorkDir
-	cmd.Env = MergeEnv(req.Env)
-	ConfigureProcessGroup(cmd)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("pi stdin pipe: %w", err)
-	}
-	stdoutR, stdoutW := io.Pipe()
-	stderrR, stderrW := io.Pipe()
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrW
-
-	if err := cmd.Start(); err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		_ = stderrR.Close()
-		_ = stderrW.Close()
-		return nil, fmt.Errorf("start pi: %w", err)
-	}
-
-	var logFile *os.File
-	if req.RawLogPath != "" {
-		logFile, _ = os.OpenFile(req.RawLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	}
-
 	h := &piHandle{
-		cmd:        cmd,
-		stdin:      stdin,
-		stdinCh:    make(chan []byte, 64),
 		emit:       emit,
-		logFile:    logFile,
 		sessionID:  req.ResumeSessionID,
 		pending:    make(map[string]chan piCommandResponse),
 		toolParams: make(map[string]string),
 		settled:    make(chan struct{}),
-		done:       make(chan struct{}),
 	}
 
-	go h.stdinLoop()
-	go h.run(stdoutR, stdoutW, stderrR, stderrW)
+	proc, err := startStdioProc(p.Binary, args, req, h.handleLine, h.closePending)
+	if err != nil {
+		return nil, err
+	}
+	h.proc = proc
 
 	if err := h.sendInitialPrompt(ctx, req.Prompt); err != nil {
-		_ = h.Stop(context.Background())
-		<-h.done
-		return nil, err
+		return nil, proc.abortStartup(err)
 	}
 	return h, nil
 }
 
 type piCommandResponse struct {
-	Success bool
-	Error   string
-	Data    json.RawMessage
+	Success      bool
+	Error        string
+	Data         json.RawMessage
+	AfterSettled bool
 }
 
 type piHandle struct {
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	stdinCh chan []byte
-	emit    func(NormalizedEvent)
-	logFile *os.File
-
+	proc   *stdioProc
+	emit   func(NormalizedEvent)
 	reqSeq atomic.Int64
 
 	mu          sync.Mutex
-	stdinClosed bool
 	stopped     bool
 	interrupted bool
+	isSettled   bool
 	sessionID   string
 	finalText   string
 	lastErr     string
@@ -124,32 +86,42 @@ type piHandle struct {
 
 	settledOnce sync.Once
 	settled     chan struct{}
-	done        chan struct{}
-	waitErr     error
+}
+
+func (h *piHandle) closePending() {
+	h.mu.Lock()
+	for id, ch := range h.pending {
+		close(ch)
+		delete(h.pending, id)
+	}
+	h.mu.Unlock()
 }
 
 func (h *piHandle) sendInitialPrompt(ctx context.Context, prompt string) error {
-	initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-
-	// Capture session ID up front via get_state (RPC mode does not emit a session header).
-	if raw, err := h.command(initCtx, "get_state", nil); err == nil {
-		var st struct {
-			SessionID   string `json:"sessionId"`
-			SessionFile string `json:"sessionFile"`
+	// Keep a short timeout for get_state only; do not ignore failures (e.g. bad --session).
+	stateCtx, cancelState := context.WithTimeout(ctx, 20*time.Second)
+	rawState, err := h.command(stateCtx, "get_state", nil)
+	cancelState()
+	if err != nil {
+		return fmt.Errorf("pi get_state: %w", err)
+	}
+	var st struct {
+		SessionID   string `json:"sessionId"`
+		SessionFile string `json:"sessionFile"`
+	}
+	if json.Unmarshal(rawState, &st) == nil {
+		h.mu.Lock()
+		if st.SessionFile != "" {
+			h.sessionID = st.SessionFile
+		} else if st.SessionID != "" {
+			h.sessionID = st.SessionID
 		}
-		if json.Unmarshal(raw, &st) == nil {
-			h.mu.Lock()
-			if st.SessionFile != "" {
-				h.sessionID = st.SessionFile
-			} else if st.SessionID != "" {
-				h.sessionID = st.SessionID
-			}
-			h.mu.Unlock()
-		}
+		h.mu.Unlock()
 	}
 
-	raw, err := h.command(initCtx, "prompt", map[string]any{"message": prompt})
+	// Do not apply a 20s timeout to prompt: Pi's _prepareRun can run compaction
+	// before sending the prompt response on long resumed sessions.
+	raw, err := h.command(ctx, "prompt", map[string]any{"message": prompt})
 	if err != nil {
 		return fmt.Errorf("pi prompt: %w", err)
 	}
@@ -157,12 +129,12 @@ func (h *piHandle) sendInitialPrompt(ctx context.Context, prompt string) error {
 		Disposition string `json:"disposition"`
 	}
 	_ = json.Unmarshal(raw, &respData)
-	// Per pi rpc.md: if disposition == "handled", no run started so don't wait for agent_settled.
 	if respData.Disposition == "handled" {
 		h.mu.Lock()
-		h.closeStdinLocked()
+		h.isSettled = true
 		h.mu.Unlock()
 		h.settledOnce.Do(func() { close(h.settled) })
+		h.proc.scheduleExitGrace()
 	}
 	return nil
 }
@@ -172,7 +144,7 @@ func (h *piHandle) command(ctx context.Context, cmdType string, fields map[strin
 	respCh := make(chan piCommandResponse, 1)
 
 	h.mu.Lock()
-	if h.stdinClosed {
+	if h.proc.isStdinClosed() {
 		h.mu.Unlock()
 		return nil, errSteerClosed
 	}
@@ -195,6 +167,9 @@ func (h *piHandle) command(ctx context.Context, cmdType string, fields map[strin
 		if !ok {
 			return nil, errors.New("pi exited before command response")
 		}
+		if cmdType == "steer" && resp.AfterSettled {
+			return nil, errSteerClosed
+		}
 		if !resp.Success {
 			if resp.Error != "" {
 				return nil, errors.New(resp.Error)
@@ -207,8 +182,6 @@ func (h *piHandle) command(ctx context.Context, cmdType string, fields map[strin
 		delete(h.pending, id)
 		h.mu.Unlock()
 		return nil, ctx.Err()
-	case <-h.done:
-		return nil, errors.New("pi exited")
 	}
 }
 
@@ -217,40 +190,12 @@ func (h *piHandle) sendJSON(v any) error {
 	if err != nil {
 		return err
 	}
-	line = append(line, '\n')
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.stdinClosed {
-		return errSteerClosed
-	}
-	select {
-	case h.stdinCh <- line:
-		return nil
-	default:
-		return errSteerClosed
-	}
-}
-
-func (h *piHandle) stdinLoop() {
-	defer h.stdin.Close()
-	for line := range h.stdinCh {
-		if _, err := h.stdin.Write(line); err != nil {
-			return
-		}
-	}
-}
-
-func (h *piHandle) closeStdinLocked() {
-	if h.stdinClosed {
-		return
-	}
-	h.stdinClosed = true
-	close(h.stdinCh)
+	return h.proc.sendLine(append(line, '\n'))
 }
 
 func (h *piHandle) Steer(ctx context.Context, message string) error {
 	h.mu.Lock()
-	if h.stdinClosed || h.stopped {
+	if h.stopped || h.isSettled || h.proc.isStdinClosed() {
 		h.mu.Unlock()
 		return errSteerClosed
 	}
@@ -272,16 +217,14 @@ func (h *piHandle) Stop(ctx context.Context) error {
 	_, _ = h.command(abortCtx, "abort", nil)
 	cancel()
 
-	h.mu.Lock()
-	h.closeStdinLocked()
-	h.mu.Unlock()
-
-	StopProcessGroup(h.cmd, h.done, 5*time.Second)
+	h.proc.stop()
 	return nil
 }
 
 func (h *piHandle) Wait() (RunResult, error) {
-	<-h.done
+	<-h.proc.done
+	cmdErr, readErr := h.proc.errors()
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	res := RunResult{
@@ -292,114 +235,44 @@ func (h *piHandle) Wait() (RunResult, error) {
 	if h.interrupted {
 		return res, nil
 	}
-	if h.waitErr != nil {
-		return res, h.waitErr
+	if readErr != nil {
+		return res, readErr
+	}
+	select {
+	case <-h.settled:
+		if h.lastErr != "" {
+			return res, errors.New(h.lastErr)
+		}
+		return res, nil
+	default:
 	}
 	if h.lastErr != "" {
 		return res, errors.New(h.lastErr)
 	}
-	return res, nil
-}
-
-func (h *piHandle) run(stdoutR *io.PipeReader, stdoutW *io.PipeWriter, stderrR *io.PipeReader, stderrW *io.PipeWriter) {
-	defer close(h.done)
-	defer func() {
-		if h.logFile != nil {
-			_ = h.logFile.Close()
-		}
-		h.mu.Lock()
-		for id, ch := range h.pending {
-			close(ch)
-			delete(h.pending, id)
-		}
-		h.mu.Unlock()
-	}()
-
-	var stderrBuf strings.Builder
-	stderrDone := make(chan struct{})
-	go func() {
-		defer close(stderrDone)
-		_ = ReadLines(stderrR, func(line []byte) {
-			if stderrBuf.Len() < 4096 {
-				stderrBuf.Write(line)
-				stderrBuf.WriteByte('\n')
-			}
-		})
-	}()
-
-	stdoutDone := make(chan error, 1)
-	go func() {
-		stdoutDone <- ReadLines(stdoutR, func(line []byte) {
-			if h.logFile != nil {
-				_, _ = h.logFile.Write(line)
-				_, _ = h.logFile.Write([]byte{'\n'})
-			}
-			h.handleLine(line)
-		})
-	}()
-
-	cmdErr := h.cmd.Wait()
-	SignalProcessGroup(h.cmd, syscall.SIGKILL)
-
-	h.mu.Lock()
-	h.closeStdinLocked()
-	h.mu.Unlock()
-
-	_ = stdoutW.Close()
-	_ = stderrW.Close()
-	readErr := <-stdoutDone
-	<-stderrDone
-	_ = stdoutR.Close()
-	_ = stderrR.Close()
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.interrupted {
-		return
-	}
-	if readErr != nil {
-		h.waitErr = readErr
-		return
-	}
-	select {
-	case <-h.settled:
-		if errors.Is(cmdErr, exec.ErrWaitDelay) && h.lastErr == "" {
-			return
-		}
-		if cmdErr != nil && h.lastErr == "" {
-			return
-		}
-		return
-	default:
-	}
 	if cmdErr != nil {
-		if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
-			h.waitErr = fmt.Errorf("pi exited: %w: %s", cmdErr, Truncate(msg, 400))
-		} else {
-			h.waitErr = fmt.Errorf("pi exited: %w", cmdErr)
+		if stderr := h.proc.stderrSummary(); stderr != "" {
+			return res, fmt.Errorf("pi exited: %w: %s", cmdErr, Truncate(stderr, 400))
 		}
-		return
+		return res, fmt.Errorf("pi exited: %w", cmdErr)
 	}
-	if h.lastErr == "" {
-		h.waitErr = errors.New("pi exited before agent_settled")
-	}
+	return res, errors.New("pi exited before agent_settled")
 }
 
 type piEvent struct {
-	Type         string          `json:"type"`
-	ID           string          `json:"id"`
-	Command      string          `json:"command"`
-	Success      bool            `json:"success"`
-	Error        string          `json:"error"`
-	ErrorMessage string          `json:"errorMessage"`
-	Data         json.RawMessage `json:"data"`
-	Aborted      bool            `json:"aborted"`
-	ToolCallID   string          `json:"toolCallId"`
-	ToolName     string          `json:"toolName"`
-	Args         json.RawMessage `json:"args"`
-	Result       json.RawMessage `json:"result"`
-	IsError      bool            `json:"isError"`
-	Message      *struct {
+	Type       string          `json:"type"`
+	ID         string          `json:"id"`
+	Method     string          `json:"method"`
+	Command    string          `json:"command"`
+	Success    bool            `json:"success"`
+	Error      string          `json:"error"`
+	Data       json.RawMessage `json:"data"`
+	Aborted    bool            `json:"aborted"`
+	ToolCallID string          `json:"toolCallId"`
+	ToolName   string          `json:"toolName"`
+	Args       json.RawMessage `json:"args"`
+	Result     json.RawMessage `json:"result"`
+	IsError    bool            `json:"isError"`
+	Message    *struct {
 		Role       string          `json:"role"`
 		StopReason string          `json:"stopReason"`
 		ErrorMsg   string          `json:"errorMessage"`
@@ -419,13 +292,28 @@ func (h *piHandle) handleLine(line []byte) {
 			h.mu.Lock()
 			ch := h.pending[ev.ID]
 			delete(h.pending, ev.ID)
+			afterSettled := h.isSettled
 			h.mu.Unlock()
 			if ch != nil {
 				ch <- piCommandResponse{
-					Success: ev.Success,
-					Error:   ev.Error,
-					Data:    ev.Data,
+					Success:      ev.Success,
+					Error:        ev.Error,
+					Data:         ev.Data,
+					AfterSettled: afterSettled,
 				}
+			}
+		}
+
+	case "extension_ui_request":
+		// Cancel blocking dialog requests so headless Runs never hang waiting for UI input.
+		switch ev.Method {
+		case "select", "confirm", "input", "editor":
+			if ev.ID != "" {
+				_ = h.sendJSON(map[string]any{
+					"type":      "extension_ui_response",
+					"id":        ev.ID,
+					"cancelled": true,
+				})
 			}
 		}
 
@@ -464,11 +352,19 @@ func (h *piHandle) handleLine(line []byte) {
 		if ev.Message == nil || ev.Message.Role != "assistant" {
 			return
 		}
-		if strings.EqualFold(ev.Message.StopReason, "error") && ev.Message.ErrorMsg != "" {
-			h.mu.Lock()
-			h.lastErr = ev.Message.ErrorMsg
-			h.mu.Unlock()
+		h.mu.Lock()
+		if strings.EqualFold(ev.Message.StopReason, "error") {
+			if ev.Message.ErrorMsg != "" {
+				h.lastErr = ev.Message.ErrorMsg
+			} else {
+				h.lastErr = "pi assistant message ended with error"
+			}
+		} else {
+			// Clear any previous transient error once a retry succeeds.
+			h.lastErr = ""
 		}
+		h.mu.Unlock()
+
 		texts, thoughts := extractPiAssistantBlocks(ev.Message.Content)
 		if h.emit != nil {
 			for _, th := range thoughts {
@@ -487,13 +383,13 @@ func (h *piHandle) handleLine(line []byte) {
 
 	case "agent_settled":
 		h.mu.Lock()
+		h.isSettled = true
 		if ev.Aborted {
 			h.interrupted = true
 		}
-		// Close stdin to request orderly shutdown of pi after agent_settled.
-		h.closeStdinLocked()
 		h.mu.Unlock()
 		h.settledOnce.Do(func() { close(h.settled) })
+		h.proc.scheduleExitGrace()
 	}
 }
 

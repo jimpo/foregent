@@ -5,16 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
-	"syscall"
-	"time"
 )
-
-var errSteerClosed = errors.New("harness stdin already closed")
 
 // Agy adapts the Antigravity CLI (`agy`) via --no-server --input-format stream-json
 // --output-format stream-json.
@@ -49,83 +43,37 @@ func (a *Agy) Start(ctx context.Context, req RunRequest, emit func(NormalizedEve
 	if req.ResumeSessionID != "" {
 		args = append(args, "--resume", req.ResumeSessionID)
 	}
-	// Attach empty prompt to -p= so -p does not consume a subsequent flag while
-	// enabling print/stream-json stdin mode.
 	args = append(args, "-p=")
 
-	cmd := exec.Command(a.Binary, args...)
-	cmd.Dir = req.WorkDir
-	cmd.Env = MergeEnv(req.Env)
-	ConfigureProcessGroup(cmd)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("agy stdin pipe: %w", err)
-	}
-	// Use io.Pipe for stdout/stderr instead of StdoutPipe/StderrPipe so cmd.Wait()
-	// can run first and enforce WaitDelay + process-group SIGKILL if an orphaned
-	// child holds stdout/stderr open after the leader exits.
-	stdoutR, stdoutW := io.Pipe()
-	stderrR, stderrW := io.Pipe()
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrW
-
-	if err := cmd.Start(); err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		_ = stderrR.Close()
-		_ = stderrW.Close()
-		return nil, fmt.Errorf("start agy: %w", err)
-	}
-
-	var logFile *os.File
-	if req.RawLogPath != "" {
-		logFile, _ = os.OpenFile(req.RawLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	}
-
 	h := &agyHandle{
-		cmd:           cmd,
-		stdin:         stdin,
-		stdinCh:       make(chan []byte, 32),
 		emit:          emit,
-		logFile:       logFile,
 		pendingTurns:  1,
-		done:          make(chan struct{}),
 		startedTools:  make(map[string]string),
 		finishedTools: make(map[string]bool),
 		stepText:      make(map[int]*strings.Builder),
 	}
 
+	proc, err := startStdioProc(a.Binary, args, req, h.handleLine, nil)
+	if err != nil {
+		return nil, err
+	}
+	h.proc = proc
+
 	line, err := encodeAgyUserMessage(req.Prompt)
 	if err != nil {
-		_ = stdin.Close()
-		SignalProcessGroup(cmd, syscall.SIGKILL)
-		_ = cmd.Wait()
-		_ = stdoutW.Close()
-		_ = stderrW.Close()
-		_ = stdoutR.Close()
-		_ = stderrR.Close()
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		return nil, fmt.Errorf("encode initial agy prompt: %w", err)
+		return nil, proc.abortStartup(fmt.Errorf("encode initial agy prompt: %w", err))
 	}
-	h.stdinCh <- line
-
-	go h.stdinLoop()
-	go h.run(stdoutR, stdoutW, stderrR, stderrW)
+	if err := proc.sendLine(line); err != nil {
+		return nil, proc.abortStartup(fmt.Errorf("send initial agy prompt: %w", err))
+	}
 	return h, nil
 }
 
 type agyHandle struct {
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	stdinCh chan []byte
-	emit    func(NormalizedEvent)
-	logFile *os.File
+	proc *stdioProc
+	emit func(NormalizedEvent)
 
 	mu            sync.Mutex
-	stdinClosed   bool
 	stopped       bool
 	pendingTurns  int
 	sawResult     bool
@@ -136,9 +84,6 @@ type agyHandle struct {
 	startedTools  map[string]string
 	finishedTools map[string]bool
 	stepText      map[int]*strings.Builder
-
-	done    chan struct{}
-	waitErr error
 }
 
 type agyInputMsg struct {
@@ -159,23 +104,6 @@ func encodeAgyUserMessage(content string) ([]byte, error) {
 	return append(line, '\n'), nil
 }
 
-func (h *agyHandle) stdinLoop() {
-	defer h.stdin.Close()
-	for line := range h.stdinCh {
-		if _, err := h.stdin.Write(line); err != nil {
-			return
-		}
-	}
-}
-
-func (h *agyHandle) closeStdinLocked() {
-	if h.stdinClosed {
-		return
-	}
-	h.stdinClosed = true
-	close(h.stdinCh)
-}
-
 func (h *agyHandle) Steer(_ context.Context, message string) error {
 	line, err := encodeAgyUserMessage(message)
 	if err != nil {
@@ -183,31 +111,29 @@ func (h *agyHandle) Steer(_ context.Context, message string) error {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.stdinClosed || h.stopped {
+	if h.stopped || h.proc.isStdinClosed() {
 		return errSteerClosed
 	}
-	select {
-	case h.stdinCh <- line:
-		h.pendingTurns++
-		return nil
-	default:
-		return errSteerClosed
+	if err := h.proc.sendLine(line); err != nil {
+		return err
 	}
+	h.pendingTurns++
+	return nil
 }
 
 func (h *agyHandle) Stop(_ context.Context) error {
 	h.mu.Lock()
 	h.stopped = true
 	h.interrupted = true
-	h.closeStdinLocked()
 	h.mu.Unlock()
-
-	StopProcessGroup(h.cmd, h.done, 5*time.Second)
+	h.proc.stop()
 	return nil
 }
 
 func (h *agyHandle) Wait() (RunResult, error) {
-	<-h.done
+	<-h.proc.done
+	cmdErr, readErr := h.proc.errors()
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	res := RunResult{
@@ -218,93 +144,31 @@ func (h *agyHandle) Wait() (RunResult, error) {
 	if h.interrupted {
 		return res, nil
 	}
-	if h.waitErr != nil {
-		return res, h.waitErr
-	}
-	if h.lastErr != "" {
-		return res, errors.New(h.lastErr)
-	}
-	return res, nil
-}
-
-func (h *agyHandle) run(stdoutR *io.PipeReader, stdoutW *io.PipeWriter, stderrR *io.PipeReader, stderrW *io.PipeWriter) {
-	defer close(h.done)
-	defer func() {
-		if h.logFile != nil {
-			_ = h.logFile.Close()
-		}
-	}()
-
-	var stderrBuf strings.Builder
-	stderrDone := make(chan struct{})
-	go func() {
-		defer close(stderrDone)
-		_ = ReadLines(stderrR, func(line []byte) {
-			if stderrBuf.Len() < 4096 {
-				stderrBuf.Write(line)
-				stderrBuf.WriteByte('\n')
-			}
-		})
-	}()
-
-	stdoutDone := make(chan error, 1)
-	go func() {
-		stdoutDone <- ReadLines(stdoutR, func(line []byte) {
-			if h.logFile != nil {
-				_, _ = h.logFile.Write(line)
-				_, _ = h.logFile.Write([]byte{'\n'})
-			}
-			h.handleLine(line)
-		})
-	}()
-
-	// Wait for the leader process first; Go enforces cmd.WaitDelay if an orphaned
-	// grandchild still holds the pipe open, then we kill the process group and close pipes.
-	cmdErr := h.cmd.Wait()
-	SignalProcessGroup(h.cmd, syscall.SIGKILL)
-
-	h.mu.Lock()
-	h.closeStdinLocked()
-	h.mu.Unlock()
-
-	_ = stdoutW.Close()
-	_ = stderrW.Close()
-	readErr := <-stdoutDone
-	<-stderrDone
-	_ = stdoutR.Close()
-	_ = stderrR.Close()
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.interrupted {
-		return
-	}
 	if readErr != nil {
-		h.waitErr = readErr
-		return
+		return res, readErr
 	}
-	// If WaitDelay fired only because an orphaned background child kept stdout open
-	// after agy already emitted a clean SUCCESS result, treat the turn as completed.
 	if errors.Is(cmdErr, exec.ErrWaitDelay) && h.sawResult && h.lastErr == "" && h.pendingTurns <= 0 {
 		cmdErr = nil
 	}
 	if cmdErr != nil {
 		if h.lastErr != "" {
-			h.waitErr = fmt.Errorf("%s (%w)", h.lastErr, cmdErr)
-		} else if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
-			h.waitErr = fmt.Errorf("agy exited: %w: %s", cmdErr, Truncate(msg, 400))
-		} else {
-			h.waitErr = fmt.Errorf("agy exited: %w", cmdErr)
+			return res, fmt.Errorf("%s (%w)", h.lastErr, cmdErr)
 		}
-		return
+		if stderr := h.proc.stderrSummary(); stderr != "" {
+			return res, fmt.Errorf("agy exited: %w: %s", cmdErr, Truncate(stderr, 400))
+		}
+		return res, fmt.Errorf("agy exited: %w", cmdErr)
+	}
+	if h.lastErr != "" {
+		return res, errors.New(h.lastErr)
 	}
 	if !h.sawResult {
-		h.waitErr = errors.New("agy exited without emitting a result event")
-		return
+		return res, errors.New("agy exited without emitting a result event")
 	}
 	if h.pendingTurns > 0 {
-		h.waitErr = fmt.Errorf("agy exited with %d unfinished turn(s)", h.pendingTurns)
+		return res, fmt.Errorf("agy exited with %d unfinished turn(s)", h.pendingTurns)
 	}
+	return res, nil
 }
 
 type agyToolInfo struct {
@@ -353,7 +217,6 @@ func (h *agyHandle) handleLine(line []byte) {
 
 	switch ev.Event {
 	case "init":
-		// ConversationID already captured above.
 	case "step_update":
 		su := ev.agyStepFields
 		if ev.StepUpdate != nil {
@@ -389,12 +252,11 @@ func (h *agyHandle) handleLine(line []byte) {
 			h.lastErr = "agy emitted empty result payload"
 		}
 		h.pendingTurns--
-		// Close stdin under the same mutex as Steer when all queued turns finish,
-		// then keep reading stdout until EOF.
-		if h.pendingTurns <= 0 {
-			h.closeStdinLocked()
-		}
+		shouldClose := h.pendingTurns <= 0
 		h.mu.Unlock()
+		if shouldClose {
+			h.proc.scheduleExitGrace()
+		}
 	}
 }
 
