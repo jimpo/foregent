@@ -117,12 +117,14 @@ func BuildInitialPrompt(
 }
 
 // WakeEvent describes a single follow-up or wake notification delivered to a Session.
+// RepoGitHub, when non-empty, binds the wake to Issues belonging to that GitHub Repo.
 type WakeEvent struct {
-	Source string
-	Event  string
-	Actor  string
-	Link   string
-	Body   string
+	RepoGitHub string
+	Source     string
+	Event      string
+	Actor      string
+	Link       string
+	Body       string
 }
 
 // FormatWakePrompt renders one or more coalesced WakeEvents into a compact wake message.

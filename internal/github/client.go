@@ -14,21 +14,40 @@ import (
 
 const (
 	DefaultAPIURL            = "https://api.github.com"
-	defaultMergeabilityTries = 3
+	defaultMergeabilityTries = 4 // initial query + up to 3 retries per ARCHITECTURE.md §5.4
 	defaultMergeabilityWait  = 3 * time.Second
 	mergeInfoPreviewAccept   = "application/vnd.github.merge-info-preview+json"
 )
 
 var branchIssueKeyRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9]*-\d+`)
 
-// ExtractIssueKey extracts the Linear Issue key (upper-cased, e.g. "JIM-42")
+// ExtractIssueKeys returns all unique upper-cased Linear Issue key candidates
+// (e.g. "JIM-42") found in a PR head branch name, preserving order.
+func ExtractIssueKeys(branch string) []string {
+	matches := branchIssueKeyRe.FindAllString(branch, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(matches))
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		u := strings.ToUpper(m)
+		if !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// ExtractIssueKey extracts the first Linear Issue key (upper-cased, e.g. "JIM-42")
 // from a PR head branch name, or "" if none is present.
 func ExtractIssueKey(branch string) string {
-	m := branchIssueKeyRe.FindString(branch)
-	if m == "" {
+	keys := ExtractIssueKeys(branch)
+	if len(keys) == 0 {
 		return ""
 	}
-	return strings.ToUpper(m)
+	return keys[0]
 }
 
 // PullRequestInfo is the minimal REST metadata needed for issue_comment lookup
@@ -196,7 +215,10 @@ func (c *Client) ConflictingPRs(ctx context.Context, repoSlug, baseBranch string
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return filterConflicting(latest), ctx.Err()
+				if conflicts := filterConflicting(latest); len(conflicts) > 0 {
+					return conflicts, nil
+				}
+				return nil, ctx.Err()
 			case <-timer.C:
 			}
 		}
@@ -271,7 +293,7 @@ func (c *Client) fetchMergeStates(ctx context.Context, repoSlug string, reqBody 
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("decode github graphql: %w", err)
 	}
-	if len(parsed.Errors) > 0 && parsed.Data.Repository == nil {
+	if len(parsed.Errors) > 0 && (parsed.Data.Repository == nil || len(parsed.Data.Repository.PullRequests.Nodes) == 0) {
 		return nil, fmt.Errorf("github graphql error: %s", parsed.Errors[0].Message)
 	}
 	if parsed.Data.Repository == nil {
@@ -284,8 +306,14 @@ func (c *Client) fetchMergeStates(ctx context.Context, repoSlug string, reqBody 
 		if node.HeadRepository == nil || !strings.EqualFold(node.HeadRepository.NameWithOwner, repoSlug) {
 			continue
 		}
-		key := ExtractIssueKey(node.HeadRefName)
-		if key == "" || !wanted[key] {
+		key := ""
+		for _, cand := range ExtractIssueKeys(node.HeadRefName) {
+			if wanted[cand] {
+				key = cand
+				break
+			}
+		}
+		if key == "" {
 			continue
 		}
 		st := node.Mergeable

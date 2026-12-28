@@ -303,14 +303,47 @@ func (c *Coordinator) ActiveIssueKeysForRepo(repoGitHub, mergePolicy string) []s
 	return keys
 }
 
-// EnqueueDebouncedWake adds a wake event to an Issue's debouncer if tracked.
-func (c *Coordinator) EnqueueDebouncedWake(issueKey string, ev WakeEvent) bool {
+// ResolveIssueForRepo maps a PR head branch (and its regex-extracted key candidates)
+// to a tracked Issue key bound to repoGitHub. Exact branch match wins over regex matches.
+func (c *Coordinator) ResolveIssueForRepo(repoGitHub, branch string, candidates []string) string {
 	c.mu.Lock()
-	_, ok := c.issues[issueKey]
-	c.mu.Unlock()
-	if !ok {
+	defer c.mu.Unlock()
+	if branch != "" {
+		for key, is := range c.issues {
+			if is.cleanupPending || !c.issueMatchesRepoLocked(is, repoGitHub) {
+				continue
+			}
+			if is.branchName == branch {
+				return key
+			}
+		}
+	}
+	for _, cand := range candidates {
+		if is, ok := c.issues[cand]; ok && !is.cleanupPending && c.issueMatchesRepoLocked(is, repoGitHub) {
+			return cand
+		}
+	}
+	return ""
+}
+
+func (c *Coordinator) issueMatchesRepoLocked(is *issueState, repoGitHub string) bool {
+	if is == nil || is.repoName == "" {
 		return false
 	}
+	repo, ok := c.cfg.Repos[is.repoName]
+	return ok && strings.EqualFold(repo.GitHub, repoGitHub)
+}
+
+// EnqueueDebouncedWake adds a wake event to an Issue's debouncer if tracked (and
+// matching ev.RepoGitHub when specified).
+func (c *Coordinator) EnqueueDebouncedWake(issueKey string, ev WakeEvent) bool {
+	c.mu.Lock()
+	is, ok := c.issues[issueKey]
+	if !ok || is.cleanupPending || (ev.RepoGitHub != "" && !c.issueMatchesRepoLocked(is, ev.RepoGitHub)) {
+		c.mu.Unlock()
+		return false
+	}
+	c.mu.Unlock()
 	c.debouncer.Add(issueKey, ev)
 	return true
 }
@@ -1328,12 +1361,19 @@ func (c *Coordinator) handleIssueUpdate(p *linear.WebhookPayload) {
 			_, tracked := c.issues[whIssue.Identifier]
 			c.mu.Unlock()
 			if tracked || whIssue.ParentID != "" {
+				lookup := whIssue.ID
+				if lookup == "" {
+					lookup = whIssue.Identifier
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				if full, ferr := c.linear.FetchIssue(ctx, whIssue.ID); ferr == nil {
+				full, ferr := c.linear.FetchIssue(ctx, lookup)
+				cancel()
+				if ferr != nil {
+					c.logger.Warn("failed to hydrate issue state on Issue.update", "issue", whIssue.Identifier, "err", ferr)
+				} else {
 					hydrated = full
 					stateType = full.State.Type
 				}
-				cancel()
 			}
 		}
 		if linear.IsTerminalState(stateType) {
@@ -1436,7 +1476,17 @@ func (c *Coordinator) deliverDebouncedWake(issueKey string, events []WakeEvent) 
 	if !ok || is.cleanupPending || is.primarySessionID == "" {
 		return
 	}
-	msg := FormatWakePrompt(events)
+	filtered := make([]WakeEvent, 0, len(events))
+	for _, ev := range events {
+		if ev.RepoGitHub != "" && !c.issueMatchesRepoLocked(is, ev.RepoGitHub) {
+			continue
+		}
+		filtered = append(filtered, ev)
+	}
+	if len(filtered) == 0 {
+		return
+	}
+	msg := FormatWakePrompt(filtered)
 	c.deliverMessageToSessionLocked(is, is.primarySessionID, msg)
 }
 

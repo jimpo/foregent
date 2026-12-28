@@ -16,10 +16,12 @@ import (
 	"github.com/jimpo/foregent/internal/config"
 	"github.com/jimpo/foregent/internal/coordinator"
 	"github.com/jimpo/foregent/internal/linear"
-	"github.com/jimpo/foregent/internal/protocol"
 )
 
-const sigPrefix = "sha256="
+const (
+	sigPrefix             = "sha256="
+	maxGitHubWebhookBytes = 25 << 20 // GitHub caps webhook payloads at 25 MiB
+)
 
 // VerifySignature validates GitHub's X-Hub-Signature-256 header against raw body bytes.
 func VerifySignature(secret string, body []byte, signature string) bool {
@@ -36,6 +38,7 @@ func VerifySignature(secret string, body []byte, signature string) bool {
 type WakeSink interface {
 	RecordGitHubWebhook()
 	ActiveIssueKeysForRepo(repoGitHub, mergePolicy string) []string
+	ResolveIssueForRepo(repoGitHub, branch string, candidates []string) string
 	EnqueueDebouncedWake(issueKey string, ev coordinator.WakeEvent) bool
 }
 
@@ -70,9 +73,13 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "github webhook secret not configured", http.StatusServiceUnavailable)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, protocol.MaxWSMessageBytes))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxGitHubWebhookBytes+1))
 	if err != nil {
 		http.Error(w, "read body failed", http.StatusBadRequest)
+		return
+	}
+	if len(body) > maxGitHubWebhookBytes {
+		http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	sig := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Hub-Signature-256")))
@@ -277,6 +284,20 @@ func isSameRepoHead(repo config.RepoConfig, headRepo *ghRepoRef) bool {
 	return strings.EqualFold(headRepo.FullName, repo.GitHub)
 }
 
+func (h *WebhookHandler) resolveKey(repo config.RepoConfig, branch string) string {
+	candidates := ExtractIssueKeys(branch)
+	if h.sink != nil {
+		if k := h.sink.ResolveIssueForRepo(repo.GitHub, branch, candidates); k != "" {
+			return k
+		}
+		return ""
+	}
+	if len(candidates) > 0 {
+		return candidates[0]
+	}
+	return ""
+}
+
 func (h *WebhookHandler) handlePRReview(repo config.RepoConfig, p *ghPayload, senderLogin, senderType string) {
 	if p.PullRequest == nil || p.Review == nil || !isSameRepoHead(repo, p.PullRequest.Head.Repo) {
 		return
@@ -295,7 +316,7 @@ func (h *WebhookHandler) handlePRReview(repo config.RepoConfig, p *ghPayload, se
 	} else if !h.isTrustedActor(repo, senderLogin, senderType, p.Review.AuthorAssociation) {
 		return
 	}
-	key := ExtractIssueKey(p.PullRequest.Head.Ref)
+	key := h.resolveKey(repo, p.PullRequest.Head.Ref)
 	if key == "" {
 		return
 	}
@@ -310,19 +331,24 @@ func (h *WebhookHandler) handlePRReview(repo config.RepoConfig, p *ghPayload, se
 	if state != "" {
 		parts = append(parts, "Review state: "+state+".")
 	}
-	if body := strings.TrimSpace(p.Review.Body); body != "" {
-		parts = append(parts, body)
+	// Never copy Review.Body on dismissed events: the review may have been authored
+	// by an untrusted external user even though a trusted maintainer dismissed it.
+	if p.Action != "dismissed" {
+		if body := strings.TrimSpace(p.Review.Body); body != "" {
+			parts = append(parts, body)
+		}
 	}
 	link := p.Review.HTMLURL
 	if link == "" {
 		link = p.PullRequest.HTMLURL
 	}
 	h.sink.EnqueueDebouncedWake(key, coordinator.WakeEvent{
-		Source: "GitHub PR review",
-		Event:  "pull_request_review " + p.Action,
-		Actor:  senderLogin,
-		Link:   link,
-		Body:   strings.Join(parts, "\n\n"),
+		RepoGitHub: repo.GitHub,
+		Source:     "GitHub PR review",
+		Event:      "pull_request_review " + p.Action,
+		Actor:      senderLogin,
+		Link:       link,
+		Body:       strings.Join(parts, "\n\n"),
 	})
 }
 
@@ -336,7 +362,7 @@ func (h *WebhookHandler) handlePRReviewComment(repo config.RepoConfig, p *ghPayl
 	if !h.isTrustedActor(repo, senderLogin, senderType, p.Comment.AuthorAssociation) {
 		return
 	}
-	key := ExtractIssueKey(p.PullRequest.Head.Ref)
+	key := h.resolveKey(repo, p.PullRequest.Head.Ref)
 	if key == "" {
 		return
 	}
@@ -355,11 +381,12 @@ func (h *WebhookHandler) handlePRReviewComment(repo config.RepoConfig, p *ghPayl
 		link = p.PullRequest.HTMLURL
 	}
 	h.sink.EnqueueDebouncedWake(key, coordinator.WakeEvent{
-		Source: "GitHub inline review comment",
-		Event:  "pull_request_review_comment " + p.Action,
-		Actor:  senderLogin,
-		Link:   link,
-		Body:   strings.Join(parts, "\n\n"),
+		RepoGitHub: repo.GitHub,
+		Source:     "GitHub inline review comment",
+		Event:      "pull_request_review_comment " + p.Action,
+		Actor:      senderLogin,
+		Link:       link,
+		Body:       strings.Join(parts, "\n\n"),
 	})
 }
 
@@ -374,13 +401,14 @@ func (h *WebhookHandler) handlePRReviewThread(repo config.RepoConfig, p *ghPaylo
 	if strings.EqualFold(senderType, "Bot") && !h.isAllowedBot(repo, senderLogin) {
 		return
 	}
-	key := ExtractIssueKey(p.PullRequest.Head.Ref)
+	key := h.resolveKey(repo, p.PullRequest.Head.Ref)
 	if key == "" {
 		return
 	}
 	link := p.PullRequest.HTMLURL
-	var parts []string
 	header := fmt.Sprintf("Review thread %s.", p.Action)
+	// Never copy thread comment bodies: the first comment may have been authored
+	// by an untrusted external user even though a trusted maintainer resolved/unresolved it.
 	if p.Thread != nil && len(p.Thread.Comments) > 0 {
 		first := p.Thread.Comments[0]
 		if first.HTMLURL != "" {
@@ -389,19 +417,14 @@ func (h *WebhookHandler) handlePRReviewThread(repo config.RepoConfig, p *ghPaylo
 		if loc := formatLocation(first.Path, first.Line, first.OriginalLine); loc != "" {
 			header = fmt.Sprintf("Review thread %s at %s.", p.Action, loc)
 		}
-		parts = append(parts, header)
-		if body := strings.TrimSpace(first.Body); body != "" {
-			parts = append(parts, body)
-		}
-	} else {
-		parts = append(parts, header)
 	}
 	h.sink.EnqueueDebouncedWake(key, coordinator.WakeEvent{
-		Source: "GitHub review thread",
-		Event:  "pull_request_review_thread " + p.Action,
-		Actor:  senderLogin,
-		Link:   link,
-		Body:   strings.Join(parts, "\n\n"),
+		RepoGitHub: repo.GitHub,
+		Source:     "GitHub review thread",
+		Event:      "pull_request_review_thread " + p.Action,
+		Actor:      senderLogin,
+		Link:       link,
+		Body:       header,
 	})
 }
 
@@ -429,7 +452,7 @@ func (h *WebhookHandler) handleIssueComment(repo config.RepoConfig, p *ghPayload
 	if pr.HeadRepo == "" || !strings.EqualFold(pr.HeadRepo, repo.GitHub) {
 		return
 	}
-	key := ExtractIssueKey(pr.HeadRef)
+	key := h.resolveKey(repo, pr.HeadRef)
 	if key == "" {
 		return
 	}
@@ -445,11 +468,12 @@ func (h *WebhookHandler) handleIssueComment(repo config.RepoConfig, p *ghPayload
 		link = p.Issue.HTMLURL
 	}
 	h.sink.EnqueueDebouncedWake(key, coordinator.WakeEvent{
-		Source: "GitHub PR comment",
-		Event:  "issue_comment " + p.Action,
-		Actor:  senderLogin,
-		Link:   link,
-		Body:   strings.Join(parts, "\n\n"),
+		RepoGitHub: repo.GitHub,
+		Source:     "GitHub PR comment",
+		Event:      "issue_comment " + p.Action,
+		Actor:      senderLogin,
+		Link:       link,
+		Body:       strings.Join(parts, "\n\n"),
 	})
 }
 
@@ -457,7 +481,7 @@ func (h *WebhookHandler) handlePullRequest(repo config.RepoConfig, p *ghPayload,
 	if p.PullRequest == nil || !isSameRepoHead(repo, p.PullRequest.Head.Repo) {
 		return
 	}
-	key := ExtractIssueKey(p.PullRequest.Head.Ref)
+	key := h.resolveKey(repo, p.PullRequest.Head.Ref)
 	if key == "" {
 		return
 	}
@@ -503,11 +527,12 @@ func (h *WebhookHandler) handlePullRequest(repo config.RepoConfig, p *ghPayload,
 	}
 
 	h.sink.EnqueueDebouncedWake(key, coordinator.WakeEvent{
-		Source: "GitHub pull_request",
-		Event:  "pull_request " + p.Action,
-		Actor:  senderLogin,
-		Link:   p.PullRequest.HTMLURL,
-		Body:   body,
+		RepoGitHub: repo.GitHub,
+		Source:     "GitHub pull_request",
+		Event:      "pull_request " + p.Action,
+		Actor:      senderLogin,
+		Link:       p.PullRequest.HTMLURL,
+		Body:       body,
 	})
 }
 
@@ -543,13 +568,13 @@ func (h *WebhookHandler) handleWorkflowRun(repo config.RepoConfig, p *ghPayload)
 		return
 	}
 
-	key := ExtractIssueKey(wr.HeadBranch)
+	key := h.resolveKey(repo, wr.HeadBranch)
 	prNum := 0
 	for _, pr := range wr.PullRequests {
 		if pr.Head.Ref == wr.HeadBranch {
 			prNum = pr.Number
 			if key == "" {
-				key = ExtractIssueKey(pr.Head.Ref)
+				key = h.resolveKey(repo, pr.Head.Ref)
 			}
 			// Drop stale CI failure if the webhook's attached PR already moved to a newer SHA.
 			if pr.Head.SHA != "" && wr.HeadSHA != "" && pr.Head.SHA != wr.HeadSHA {
@@ -578,10 +603,11 @@ func (h *WebhookHandler) handleWorkflowRun(repo config.RepoConfig, p *ghPayload)
 		body += fmt.Sprintf("\nCommit: %s", wr.HeadSHA)
 	}
 	h.sink.EnqueueDebouncedWake(key, coordinator.WakeEvent{
-		Source: "GitHub CI failure",
-		Event:  fmt.Sprintf("workflow_run %s (%s)", wr.Name, wr.Conclusion),
-		Link:   wr.HTMLURL,
-		Body:   body,
+		RepoGitHub: repo.GitHub,
+		Source:     "GitHub CI failure",
+		Event:      fmt.Sprintf("workflow_run %s (%s)", wr.Name, wr.Conclusion),
+		Link:       wr.HTMLURL,
+		Body:       body,
 	})
 }
 
@@ -625,10 +651,11 @@ func (h *WebhookHandler) handlePush(repo config.RepoConfig, p *ghPayload) {
 			body += "\n\nRecent commits on " + repo.DefaultBranch + ":\n" + commitSummary
 		}
 		h.sink.EnqueueDebouncedWake(key, coordinator.WakeEvent{
-			Source: "GitHub merge conflict",
-			Event:  fmt.Sprintf("push to %s left PR #%d conflicting", repo.DefaultBranch, pr.Number),
-			Link:   fmt.Sprintf("https://github.com/%s/pull/%d", repo.GitHub, pr.Number),
-			Body:   body,
+			RepoGitHub: repo.GitHub,
+			Source:     "GitHub merge conflict",
+			Event:      fmt.Sprintf("push to %s left PR #%d conflicting", repo.DefaultBranch, pr.Number),
+			Link:       fmt.Sprintf("https://github.com/%s/pull/%d", repo.GitHub, pr.Number),
+			Body:       body,
 		})
 	}
 }

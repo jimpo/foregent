@@ -90,7 +90,14 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 	})
 
 	if ghSecret := os.Getenv("GITHUB_WEBHOOK_SECRET"); ghSecret != "" {
-		ghClient := github.NewClient(os.Getenv("GITHUB_API_URL"), os.Getenv("GITHUB_TOKEN"), nil)
+		if strings.TrimSpace(cfg.GitHubBotUsername) == "" {
+			return fmt.Errorf("github_bot_username must be set in config when GITHUB_WEBHOOK_SECRET is configured (prevents self-reply webhook loops)")
+		}
+		ghToken := os.Getenv("GITHUB_TOKEN")
+		if ghToken == "" {
+			logger.Warn("GITHUB_TOKEN is unset; issue_comment lookups, stale CI head_sha checks, and push-to-default conflict wakes are disabled")
+		}
+		ghClient := github.NewClient(os.Getenv("GITHUB_API_URL"), ghToken, nil)
 		coord.SetGitHubHandler(github.NewWebhookHandler(cfg, ghSecret, ghClient, coord, logger))
 	}
 

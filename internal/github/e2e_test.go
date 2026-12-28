@@ -70,6 +70,19 @@ github = "jimpo/foregent"
 default_branch = "main"
 merge_policy = "pr"
 worker_tags = ["devbox"]
+
+[repos.foregent.routing]
+labels = ["foregent"]
+
+[repos.public]
+github = "jimpo/public"
+default_branch = "main"
+merge_policy = "pr"
+worker_tags = ["devbox"]
+allowed_github_bots = ["public-only[bot]"]
+
+[repos.public.routing]
+labels = ["public"]
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -165,9 +178,9 @@ func TestM3_E2E_GitHubIssueCommentLookupAndPushConflictRetry(t *testing.T) {
 	s, rh := setupM3Env(t)
 
 	// Create 3 Issues: JIM-100 (conflicting PR), JIM-101 (mergeable PR), JIM-102 (parent with no PR).
-	s.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-100", Title: "Conflicting PR", BranchName: "agent/jim-100-conflict"})
-	s.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-101", Title: "Clean PR", BranchName: "agent/jim-101-clean"})
-	s.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-102", Title: "Parent supervisor", BranchName: "agent/jim-102-parent"})
+	s.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-100", Title: "Conflicting PR", BranchName: "dev-2/jim-100-conflict", Labels: []string{"foregent"}})
+	s.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-101", Title: "Clean PR", BranchName: "agent/jim-101-clean", Labels: []string{"foregent"}})
+	s.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-102", Title: "Parent supervisor", BranchName: "agent/jim-102-parent", Labels: []string{"foregent"}})
 
 	sess100, _ := s.DelegateIssue("JIM-100")
 	sess101, _ := s.DelegateIssue("JIM-101")
@@ -179,7 +192,7 @@ func TestM3_E2E_GitHubIssueCommentLookupAndPushConflictRetry(t *testing.T) {
 	// Register simulated GitHub PRs: JIM-100 starts UNKNOWN -> retries -> CONFLICTING!
 	s.AddPR("jimpo/foregent", sim.SimPR{
 		Number:           10,
-		HeadRef:          "agent/jim-100-conflict",
+		HeadRef:          "dev-2/jim-100-conflict",
 		HeadRepo:         "jimpo/foregent",
 		BaseRef:          "main",
 		Mergeable:        "UNKNOWN",
@@ -194,6 +207,25 @@ func TestM3_E2E_GitHubIssueCommentLookupAndPushConflictRetry(t *testing.T) {
 		Mergeable:        "MERGEABLE",
 		MergeStateStatus: "CLEAN",
 	})
+
+	// 0. Cross-Repo isolation: bot allowed ONLY on jimpo/public commenting on a PR
+	// in jimpo/public named after JIM-100 (bound to jimpo/foregent) MUST NOT wake JIM-100!
+	if err := s.SendGitHubWebhook("pull_request_review", map[string]any{
+		"action":     "submitted",
+		"repository": map[string]any{"full_name": "jimpo/public"},
+		"sender":     map[string]any{"login": "public-only[bot]", "type": "Bot"},
+		"review":     map[string]any{"state": "commented", "body": "CROSS-REPO INJECTION", "author_association": "NONE"},
+		"pull_request": map[string]any{
+			"number": 99,
+			"head":   map[string]any{"ref": "agent/jim-100-evil", "repo": map[string]any{"full_name": "jimpo/public"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	if len(rh.promptsFor("JIM-100")) != 1 {
+		t.Fatalf("cross-repo PR webhook woke JIM-100: %+v", rh.promptsFor("JIM-100"))
+	}
 
 	// 1. Send issue_comment on PR #10 (requires lazy REST lookup to discover branch -> JIM-100).
 	if err := s.SendGitHubWebhook("issue_comment", map[string]any{
@@ -243,11 +275,12 @@ func TestM3_E2E_IssueEditAndSubIssueParentWake(t *testing.T) {
 	s, rh := setupM3Env(t)
 
 	// Create parent + child (with linked PR attachment).
-	s.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-200", Title: "Parent epic"})
+	s.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-200", Title: "Parent epic", Labels: []string{"foregent"}})
 	s.CreateIssue(sim.CreateIssueOpts{
 		Identifier: "JIM-201",
 		Title:      "Child task",
 		ParentKey:  "JIM-200",
+		Labels:     []string{"foregent"},
 		Attachments: []linear.Attachment{
 			{Title: "PR #42", URL: "https://github.com/jimpo/foregent/pull/42"},
 		},
@@ -273,8 +306,9 @@ func TestM3_E2E_IssueEditAndSubIssueParentWake(t *testing.T) {
 	}
 	waitResponses(t, s, parentSess, 2)
 
-	// 3. Child transitions to Done -> wakes parent Primary Session with child key, state, and PR URL!
-	if err := s.UpdateIssueState("JIM-201", "completed", s.AppUserID); err != nil {
+	// 3. Child transitions to Done with data.state OMITTED in webhook payload (tests hydration fallback)
+	// -> still cleans up child AND wakes parent Primary Session with child key, state, and PR URL!
+	if err := s.UpdateIssueStateWithoutStatePayload("JIM-201", "completed", s.AppUserID); err != nil {
 		t.Fatal(err)
 	}
 	waitResponses(t, s, parentSess, 3)

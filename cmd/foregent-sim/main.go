@@ -86,6 +86,7 @@ func main() {
 	cfgTOML := fmt.Sprintf(`
 default_harness = %q
 default_model = %q
+github_bot_username = "foregent-bot"
 
 [repos.demo]
 github = "sim/demo"
@@ -290,7 +291,14 @@ worker_tags = ["sim"]
 					},
 				})
 			case "push-main":
-				s.AddPR("sim/demo", sim.SimPR{Number: 1, HeadRef: branch, HeadRepo: "sim/demo", BaseRef: "main", Mergeable: "CONFLICTING", MergeStateStatus: "DIRTY"})
+				prNum := 1
+				if _, digits, ok := strings.Cut(key, "-"); ok {
+					var n int
+					if _, serr := fmt.Sscanf(digits, "%d", &n); serr == nil && n > 0 {
+						prNum = n
+					}
+				}
+				s.AddPR("sim/demo", sim.SimPR{Number: prNum, HeadRef: branch, HeadRepo: "sim/demo", BaseRef: "main", Mergeable: "CONFLICTING", MergeStateStatus: "DIRTY"})
 				err = s.SendGitHubWebhook("push", map[string]any{
 					"ref":        "refs/heads/main",
 					"repository": map[string]any{"full_name": "sim/demo"},

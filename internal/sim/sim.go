@@ -347,6 +347,16 @@ func (s *Sim) promptSession(sessionID, body, signal string) error {
 // UpdateIssueState changes an Issue's workflow state and fires a Linear Issue.update webhook.
 // Set actorID to s.AppUserID to simulate an agent marking its own Issue Done.
 func (s *Sim) UpdateIssueState(issueKey, stateTypeOrName, actorID string) error {
+	return s.updateIssueState(issueKey, stateTypeOrName, actorID, true)
+}
+
+// UpdateIssueStateWithoutStatePayload behaves like UpdateIssueState but omits
+// data.state from the webhook payload (forcing Coordinator GraphQL hydration).
+func (s *Sim) UpdateIssueStateWithoutStatePayload(issueKey, stateTypeOrName, actorID string) error {
+	return s.updateIssueState(issueKey, stateTypeOrName, actorID, false)
+}
+
+func (s *Sim) updateIssueState(issueKey, stateTypeOrName, actorID string, includeState bool) error {
 	s.mu.Lock()
 	si, ok := s.issues[issueKey]
 	if !ok {
@@ -380,7 +390,9 @@ func (s *Sim) UpdateIssueState(issueKey, stateTypeOrName, actorID string) error 
 		"url":         iss.URL,
 		"branchName":  iss.BranchName,
 		"stateId":     target.ID,
-		"state":       map[string]any{"id": target.ID, "name": target.Name, "type": target.Type},
+	}
+	if includeState {
+		data["state"] = map[string]any{"id": target.ID, "name": target.Name, "type": target.Type}
 	}
 	if iss.Parent != nil {
 		data["parentId"] = iss.Parent.ID
@@ -473,6 +485,17 @@ func (s *Sim) SendGitHubWebhook(event string, payload any) error {
 	if s.CoordinatorURL == "" {
 		return fmt.Errorf("CoordinatorURL not set on Sim")
 	}
+	deliveryID := fmt.Sprintf("gh-deliv-%d", s.seq.Add(1))
+	// When payload is a map, attach a unique delivery marker so repeated synthetic
+	// commands in foregent-sim don't collide on signature dedupe.
+	if m, ok := payload.(map[string]any); ok {
+		cloned := make(map[string]any, len(m)+1)
+		for k, v := range m {
+			cloned[k] = v
+		}
+		cloned["_sim_delivery_id"] = deliveryID
+		payload = cloned
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -487,6 +510,7 @@ func (s *Sim) SendGitHubWebhook(event string, payload any) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-GitHub-Event", event)
+	req.Header.Set("X-GitHub-Delivery", deliveryID)
 	req.Header.Set("X-Hub-Signature-256", sig)
 
 	resp, err := http.DefaultClient.Do(req)
