@@ -12,6 +12,8 @@
 #
 # Note (ADR-0003): Do not configure Linear/GitHub MCP servers in Harness global
 # configs on Worker hosts; agents use `gh` and `linearis` CLIs on PATH instead.
+# Enable lingering (`sudo loginctl enable-linger <user>`) on the devbox so the
+# user service starts at boot and survives SSH logout.
 { config, lib, pkgs, ... }:
 
 let

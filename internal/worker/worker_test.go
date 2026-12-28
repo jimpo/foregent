@@ -102,3 +102,53 @@ func TestWorkerSerializesCleanupBeforeNewStartTurn(t *testing.T) {
 		t.Fatal("expected sess-new to survive in sessions.json (not deleted by stale cleanup)")
 	}
 }
+
+type slowStopHandle struct {
+	delay time.Duration
+	done  chan struct{}
+}
+
+func (*slowStopHandle) Steer(context.Context, string) error { return nil }
+func (h *slowStopHandle) Stop(context.Context) error {
+	time.Sleep(h.delay)
+	close(h.done)
+	return nil
+}
+func (h *slowStopHandle) Wait() (harness.RunResult, error) {
+	<-h.done
+	return harness.RunResult{HarnessSessionID: "h-slow"}, nil
+}
+
+func TestStopAllActiveTurnsParallel(t *testing.T) {
+	w, err := New(Options{
+		WorkerID:  "w-stop",
+		WorkRoot:  t.TempDir(),
+		Harnesses: map[string]harness.Harness{"agy": &quickHarness{}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 4
+	const perStop = 150 * time.Millisecond
+	for i := 0; i < n; i++ {
+		id := "turn-" + string(rune('a'+i))
+		w.activeTurns[id] = &activeTurn{
+			turnID:      id,
+			handle:      &slowStopHandle{delay: perStop, done: make(chan struct{})},
+			cancelSetup: func() {},
+		}
+	}
+
+	start := time.Now()
+	w.stopAllActiveTurns()
+	elapsed := time.Since(start)
+
+	if elapsed >= 3*perStop {
+		t.Fatalf("stopAllActiveTurns took %v for %d handles (%v each) — appears serial", elapsed, n, perStop)
+	}
+	for id, at := range w.activeTurns {
+		if !at.isStopped() {
+			t.Fatalf("turn %s not marked stopped", id)
+		}
+	}
+}

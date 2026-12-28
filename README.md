@@ -71,4 +71,4 @@ go test -tags=contract -v ./internal/harness ./internal/linear ./internal/github
   docker push ghcr.io/jimpo/foregent:v0.1.0
   ```
 - **Kubernetes Coordinator:** [deploy/k8s/coordinator.yaml](deploy/k8s/coordinator.yaml) (`replicas: 1`, `strategy: Recreate`), [deploy/k8s/secret.example.yaml](deploy/k8s/secret.example.yaml), and [deploy/config.example.toml](deploy/config.example.toml).
-- **Devbox Worker (Nix Home Manager):** [flake.nix](flake.nix) exports `packages.<system>.default` and `homeManagerModules.foregent-worker` ([deploy/nix/worker-module.nix](deploy/nix/worker-module.nix)).
+- **Devbox Worker (Nix Home Manager):** [flake.nix](flake.nix) exports `packages.<system>.default` and `homeManagerModules.foregent-worker` ([deploy/nix/worker-module.nix](deploy/nix/worker-module.nix)). Run `sudo loginctl enable-linger <user>` on the devbox so the systemd user service starts at boot and stays alive after SSH logout.

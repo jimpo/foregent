@@ -5,6 +5,7 @@ package linear
 import (
 	"context"
 	"os"
+	"os/exec"
 	"testing"
 	"time"
 )
@@ -47,5 +48,18 @@ func TestLinearContract_ClientCredentialsAndGraphQL(t *testing.T) {
 			t.Fatalf("FetchIssue(%q) returned empty identifier", issueKey)
 		}
 		t.Logf("Fetched %s (%s, state=%s/%s)", iss.Identifier, iss.Title, iss.State.Name, iss.State.Type)
+	}
+
+	// Verify `linearis` forwards LINEAR_API_TOKEN="Bearer <oauth_app_token>" verbatim.
+	if bin, err := exec.LookPath("linearis"); err == nil {
+		tok, err := tp.Token(ctx)
+		if err != nil {
+			t.Fatalf("Token() failed: %v", err)
+		}
+		cmd := exec.CommandContext(ctx, bin, "teams", "list")
+		cmd.Env = append(os.Environ(), "LINEAR_API_TOKEN=Bearer "+tok)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("linearis teams list failed with Bearer token: %v\n%s", err, string(out))
+		}
 	}
 }
