@@ -905,11 +905,16 @@ func (c *Coordinator) handleSteerResult(sr protocol.SteerResultFrame) {
 func (c *Coordinator) ackInflight(workerID string, key turnSeqKey) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.sendAckLocked(workerID, key.turnID, key.seq) {
-		delete(c.inflightSeqs, key)
-	} else {
-		// Worker offline: mark posted=true so replay sends ack immediately without double-posting.
-		c.inflightSeqs[key] = true
+	// Keep posted=true even after enqueueing ack so a socket drop before write still
+	// replies with ack without double-posting; cap map growth by clearing posted entries.
+	c.inflightSeqs[key] = true
+	c.sendAckLocked(workerID, key.turnID, key.seq)
+	if len(c.inflightSeqs) > 2048 {
+		for k, posted := range c.inflightSeqs {
+			if posted && k != key {
+				delete(c.inflightSeqs, k)
+			}
+		}
 	}
 }
 
@@ -1154,6 +1159,12 @@ func (c *Coordinator) handleSessionPrompted(p *linear.WebhookPayload) {
 		return
 	}
 
+	if is.cleanupPending {
+		c.mu.Unlock()
+		c.postError(sessionID, "Issue is closing; re-delegate or open a new Session to continue.")
+		return
+	}
+
 	if ss.awaitingRepo || is.repoName == "" {
 		repo, ok := MatchRepoSelection(c.cfg, body)
 		if !ok {
@@ -1194,6 +1205,33 @@ func (c *Coordinator) handleSessionPrompted(p *linear.WebhookPayload) {
 		}
 		c.mu.Unlock()
 		return
+	}
+
+	// If the Session has no established Harness Thread and no cached Issue (e.g. after
+	// Coordinator restart following a failed initial Turn), hydrate the Issue before
+	// queueing so scheduleLocked can rebuild the full initial prompt + this reply.
+	if ss.harnessSessionID == "" && ss.cachedIssue == nil && is.activeTurnID == "" {
+		whIssue := p.AgentSession.Issue
+		if whIssue == nil {
+			whIssue = &linear.WebhookIssue{ID: is.issueID, Identifier: issueKey}
+		}
+		c.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		fresh := c.hydrateOrFallbackIssue(ctx, whIssue)
+		cancel()
+		c.mu.Lock()
+		is = c.issues[issueKey]
+		if is == nil || is.cleanupPending {
+			c.mu.Unlock()
+			c.postError(sessionID, "Issue is closing; re-delegate or open a new Session to continue.")
+			return
+		}
+		ss = is.sessions[sessionID]
+		if ss == nil {
+			c.mu.Unlock()
+			return
+		}
+		ss.cachedIssue = fresh
 	}
 
 	actor := ""
@@ -1366,13 +1404,42 @@ func (c *Coordinator) maybeWakeParentOnChildTerminal(child *linear.WebhookIssue)
 }
 
 func (c *Coordinator) deliverDebouncedWake(issueKey string, events []WakeEvent) {
+	msg := FormatWakePrompt(events)
+	c.mu.Lock()
+	is, ok := c.issues[issueKey]
+	if !ok || is.cleanupPending || is.primarySessionID == "" {
+		c.mu.Unlock()
+		return
+	}
+	primaryID := is.primarySessionID
+	ss := is.sessions[primaryID]
+	needHydrate := ss != nil && ss.harnessSessionID == "" && ss.cachedIssue == nil && is.activeTurnID == ""
+	issueID := is.issueID
+	c.mu.Unlock()
+
+	if needHydrate {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		fresh := c.hydrateOrFallbackIssue(ctx, &linear.WebhookIssue{ID: issueID, Identifier: issueKey})
+		cancel()
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		is, ok := c.issues[issueKey]
+		if !ok || is.cleanupPending || is.primarySessionID == "" {
+			return
+		}
+		if ss := is.sessions[is.primarySessionID]; ss != nil && ss.cachedIssue == nil {
+			ss.cachedIssue = fresh
+		}
+		c.deliverMessageToSessionLocked(is, is.primarySessionID, msg)
+		return
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	is, ok := c.issues[issueKey]
+	is, ok = c.issues[issueKey]
 	if !ok || is.cleanupPending || is.primarySessionID == "" {
 		return
 	}
-	msg := FormatWakePrompt(events)
 	c.deliverMessageToSessionLocked(is, is.primarySessionID, msg)
 }
 
@@ -1414,6 +1481,15 @@ func (c *Coordinator) enqueueFollowUpLocked(is *issueState, sessionID, message s
 	repo, ok := c.cfg.Repos[is.repoName]
 	if !ok {
 		return
+	}
+
+	// If this Session already has an unstarted initial Turn queued, fold the follow-up
+	// message into its prompt instead of enqueueing a second Turn ahead of it.
+	for _, existing := range c.queued {
+		if existing.isInitial && existing.linearSessionID == sessionID {
+			existing.prompt += "\n\n" + message
+			return
+		}
 	}
 
 	// Store rawMessage and resolve prompt + resumeSessionID lazily at dispatch time in
@@ -1542,7 +1618,7 @@ func (c *Coordinator) initiateCleanup(issueKey string, deferIfActive bool) {
 func (c *Coordinator) forceStopForCleanup(issueKey string, gen uint64) {
 	c.mu.Lock()
 	is, ok := c.issues[issueKey]
-	if !ok || is.gen != gen || is.activeTurnID == "" {
+	if !ok || !is.cleanupPending || is.cleanupGen != gen || is.activeTurnID == "" {
 		c.mu.Unlock()
 		return
 	}
@@ -1571,9 +1647,7 @@ func (c *Coordinator) flushAndCleanup(issueKey, sessionID string, gen uint64) {
 			RepoGitHub:  repo.GitHub,
 			TeardownCmd: repo.TeardownCmd,
 		}
-		if wk, ok := c.workers[is.ownerWorkerID]; ok {
-			wk.enqueueLocked(frame)
-		} else {
+		if wk, ok := c.workers[is.ownerWorkerID]; !ok || !wk.enqueueLocked(frame) {
 			c.pendingCleanups[is.ownerWorkerID] = append(c.pendingCleanups[is.ownerWorkerID], frame)
 		}
 	}
@@ -1711,6 +1785,8 @@ func (c *Coordinator) dispatchStartTurn(workerID string, frame protocol.StartTur
 	}
 	c.dispatchedTurns[frame.TurnID] = dispatchedTurn{workerID: workerID, frame: frame}
 	if wk, ok := c.workers[workerID]; ok {
+		// Ensure activeTurns tracks this Turn even if the Worker reconnected during token fetch.
+		wk.activeTurns[frame.TurnID] = frame.IssueKey
 		wk.enqueueLocked(frame)
 	}
 	c.mu.Unlock()

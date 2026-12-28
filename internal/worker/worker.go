@@ -427,29 +427,7 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		w.mu.Unlock()
 	}()
 
-	// Wait for any in-flight cleanup_issue on the same Issue to complete BEFORE
-	// touching sessions.json or the Worktree.
-	for {
-		w.mu.Lock()
-		ch := w.cleaningIssue[f.IssueKey]
-		w.mu.Unlock()
-		if ch == nil {
-			break
-		}
-		select {
-		case <-ch:
-		case <-turnCtx.Done():
-			w.finishTurn(at, protocol.SessionInfo{
-				LinearSessionID: f.LinearSessionID,
-				IssueKey:        f.IssueKey,
-				Repo:            f.RepoSpec.Name,
-				Harness:         f.Harness,
-			}, protocol.StatusInterrupted, "", "")
-			return
-		}
-	}
-
-	// Persist active turn marker and full session metadata before doing any work.
+	// Build full SessionInfo up front so even a stop during cleanup wait persists complete metadata.
 	sess, existed := w.sessions.Get(f.LinearSessionID)
 	if !existed {
 		sess = protocol.SessionInfo{
@@ -464,7 +442,6 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 			CreatedAt:       time.Now().UTC(),
 		}
 	}
-	sess.ActiveTurnID = f.TurnID
 	if f.Model != "" {
 		sess.Model = f.Model
 	}
@@ -477,6 +454,25 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 	if f.ResumeSessionID != "" && sess.HarnessSessionID == "" {
 		sess.HarnessSessionID = f.ResumeSessionID
 	}
+
+	// Wait for any in-flight cleanup_issue on the same Issue to complete BEFORE
+	// touching sessions.json or the Worktree.
+	for {
+		w.mu.Lock()
+		ch := w.cleaningIssue[f.IssueKey]
+		w.mu.Unlock()
+		if ch == nil {
+			break
+		}
+		select {
+		case <-ch:
+		case <-turnCtx.Done():
+			w.finishTurn(at, sess, protocol.StatusInterrupted, "", "")
+			return
+		}
+	}
+
+	sess.ActiveTurnID = f.TurnID
 	if err := w.sessions.Upsert(sess); err != nil {
 		w.finishTurn(at, sess, protocol.StatusFailed, "", fmt.Sprintf("persist session: %v", err))
 		return

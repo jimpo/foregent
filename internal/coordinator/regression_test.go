@@ -3,6 +3,7 @@ package coordinator_test
 import (
 	"context"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -10,7 +11,9 @@ import (
 
 	"github.com/jimpo/foregent/internal/config"
 	"github.com/jimpo/foregent/internal/coordinator"
+	"github.com/jimpo/foregent/internal/harness"
 	"github.com/jimpo/foregent/internal/linear"
+	"github.com/jimpo/foregent/internal/sim"
 )
 
 type slowDeadlockPoster struct {
@@ -116,5 +119,84 @@ func TestMatchRepoSelectionExactOnly(t *testing.T) {
 	}
 	if r, ok := coordinator.MatchRepoSelection(cfg, "demo (jimpo/demo)"); !ok || r.Name != "demo" {
 		t.Fatalf("formatted option should match: %+v %v", r, ok)
+	}
+}
+
+// Regression test for Opus M1 Round 3 finding #1: a user reply arriving while a
+// Session's initial Turn is still queued (all Worker slots full) folds into the
+// initial Turn's prompt rather than spawning two separate initial Turns.
+func TestE2E_ReplyWhileInitialQueuedFoldsIntoInitialPrompt(t *testing.T) {
+	blockerStarted := make(chan struct{})
+	releaseBlocker := make(chan struct{})
+
+	var mu sync.Mutex
+	var jim2Prompts []string
+
+	fh := &fakeHarness{
+		name: "agy",
+		run: func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) *fakeHandle {
+			if strings.Contains(req.Prompt, "JIM-70") {
+				close(blockerStarted)
+				return &fakeHandle{
+					waitFn: func() (harness.RunResult, error) {
+						<-releaseBlocker
+						return harness.RunResult{HarnessSessionID: "t70", FinalText: "blocker done"}, nil
+					},
+				}
+			}
+			mu.Lock()
+			jim2Prompts = append(jim2Prompts, req.Prompt)
+			mu.Unlock()
+			return &fakeHandle{
+				waitFn: func() (harness.RunResult, error) {
+					return harness.RunResult{HarnessSessionID: "t71", FinalText: "single folded turn done"}, nil
+				},
+			}
+		},
+	}
+
+	env := setupE2E(t, singleRepoTOML, 1, fh)
+	env.sim.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-70", Title: "Blocker"})
+	env.sim.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-71", Title: "Queued issue"})
+
+	if _, err := env.sim.DelegateIssue("JIM-70"); err != nil {
+		t.Fatal(err)
+	}
+	<-blockerStarted
+
+	sess71, err := env.sim.DelegateIssue("JIM-71")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	// Reply to JIM-71 while it is still queued waiting for the single worker slot.
+	if err := env.sim.PromptSession(sess71, "Extra constraint X"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(releaseBlocker)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := env.sim.WaitForActivity(ctx, sess71, func(list []sim.RecordedActivity) bool {
+		for _, a := range list {
+			if a.Content["type"] == "response" && a.Content["body"] == "single folded turn done" {
+				return true
+			}
+		}
+		return false
+	}); err != nil {
+		t.Fatalf("WaitForActivity: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(jim2Prompts) != 1 {
+		t.Fatalf("expected exactly 1 folded Turn for JIM-71, got %d", len(jim2Prompts))
+	}
+	if !strings.Contains(jim2Prompts[0], "<foregent_instructions>") || !strings.Contains(jim2Prompts[0], "Extra constraint X") {
+		t.Fatalf("folded prompt missing instructions or reply: %q", jim2Prompts[0])
 	}
 }
