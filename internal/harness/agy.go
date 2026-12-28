@@ -53,11 +53,12 @@ func (a *Agy) Start(ctx context.Context, req RunRequest, emit func(NormalizedEve
 		stepText:      make(map[int]*strings.Builder),
 	}
 
-	proc, err := startStdioProc(a.Binary, args, req, h.handleLine, nil)
+	proc, err := newStdioProc(a.Binary, args, req)
 	if err != nil {
 		return nil, err
 	}
 	h.proc = proc
+	proc.start(h.handleLine, nil)
 
 	line, err := encodeAgyUserMessage(req.Prompt)
 	if err != nil {
@@ -147,7 +148,7 @@ func (h *agyHandle) Wait() (RunResult, error) {
 	if readErr != nil {
 		return res, readErr
 	}
-	if errors.Is(cmdErr, exec.ErrWaitDelay) && h.sawResult && h.lastErr == "" && h.pendingTurns <= 0 {
+	if (errors.Is(cmdErr, exec.ErrWaitDelay) || h.proc.wasGraceKilled()) && h.sawResult && h.lastErr == "" && h.pendingTurns <= 0 {
 		cmdErr = nil
 	}
 	if cmdErr != nil {

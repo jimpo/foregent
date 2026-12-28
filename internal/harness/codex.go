@@ -37,11 +37,12 @@ func (c *Codex) Start(ctx context.Context, req RunRequest, emit func(NormalizedE
 		turnDone: make(chan struct{}),
 	}
 
-	proc, err := startStdioProc(c.Binary, []string{"app-server"}, req, h.handleLine, h.closePending)
+	proc, err := newStdioProc(c.Binary, []string{"app-server"}, req)
 	if err != nil {
 		return nil, err
 	}
 	h.proc = proc
+	proc.start(h.handleLine, h.closePending)
 
 	if err := h.handshakeAndStart(ctx, req); err != nil {
 		return nil, proc.abortStartup(err)

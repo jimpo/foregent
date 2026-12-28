@@ -51,11 +51,12 @@ func (c *Claude) Start(ctx context.Context, req RunRequest, emit func(Normalized
 		toolParams: make(map[string]string),
 	}
 
-	proc, err := startStdioProc(c.Binary, args, req, h.handleLine, nil)
+	proc, err := newStdioProc(c.Binary, args, req)
 	if err != nil {
 		return nil, err
 	}
 	h.proc = proc
+	proc.start(h.handleLine, nil)
 
 	line, err := encodeClaudeUserMessage(req.Prompt)
 	if err != nil {
@@ -71,15 +72,16 @@ type claudeHandle struct {
 	proc *stdioProc
 	emit func(NormalizedEvent)
 
-	mu          sync.Mutex
-	stopped     bool
-	sawResult   bool
-	sessionID   string
-	finalText   string
-	lastErr     string
-	interrupted bool
-	toolNames   map[string]string
-	toolParams  map[string]string
+	mu              sync.Mutex
+	stopped         bool
+	sawResult       bool
+	bgNonBashActive bool
+	sessionID       string
+	finalText       string
+	lastErr         string
+	interrupted     bool
+	toolNames       map[string]string
+	toolParams      map[string]string
 }
 
 func encodeClaudeUserMessage(content string) ([]byte, error) {
@@ -136,7 +138,7 @@ func (h *claudeHandle) Wait() (RunResult, error) {
 	if readErr != nil {
 		return res, readErr
 	}
-	if errors.Is(cmdErr, exec.ErrWaitDelay) && h.sawResult && h.lastErr == "" {
+	if (errors.Is(cmdErr, exec.ErrWaitDelay) || h.proc.wasGraceKilled()) && h.sawResult && h.lastErr == "" {
 		cmdErr = nil
 	}
 	if cmdErr != nil {
@@ -170,13 +172,18 @@ type claudeContentBlock struct {
 }
 
 type claudeEvent struct {
-	Type      string   `json:"type"`
-	Subtype   string   `json:"subtype"`
-	SessionID string   `json:"session_id"`
-	IsError   bool     `json:"is_error"`
-	Result    string   `json:"result"`
-	Errors    []string `json:"errors"`
-	Message   *struct {
+	Type            string   `json:"type"`
+	Subtype         string   `json:"subtype"`
+	SessionID       string   `json:"session_id"`
+	ParentToolUseID *string  `json:"parent_tool_use_id"`
+	IsError         bool     `json:"is_error"`
+	Result          string   `json:"result"`
+	Errors          []string `json:"errors"`
+	Tasks           []struct {
+		Type   string `json:"type"`
+		Status string `json:"status"`
+	} `json:"tasks"`
+	Message *struct {
 		Role    string               `json:"role"`
 		Content []claudeContentBlock `json:"content"`
 	} `json:"message"`
@@ -194,14 +201,40 @@ func (h *claudeHandle) handleLine(line []byte) {
 	}
 
 	switch ev.Type {
+	case "system":
+		switch ev.Subtype {
+		case "init":
+			// A new turn started (e.g. queued steer or subagent continuation): cancel any exit grace timer.
+			h.proc.cancelExitGrace()
+		case "background_tasks_changed":
+			hasNonBash := false
+			for _, t := range ev.Tasks {
+				if t.Type != "local_bash" && t.Status != "completed" && t.Status != "failed" && t.Status != "stopped" {
+					hasNonBash = true
+					break
+				}
+			}
+			h.mu.Lock()
+			h.bgNonBashActive = hasNonBash
+			sawResult := h.sawResult
+			h.mu.Unlock()
+			if hasNonBash {
+				h.proc.cancelExitGrace()
+			} else if sawResult {
+				h.proc.scheduleExitGrace()
+			}
+		}
 	case "assistant":
+		// Any new assistant activity after an earlier result means Claude is still running a turn.
+		h.proc.cancelExitGrace()
 		if ev.Message == nil || h.emit == nil {
 			return
 		}
+		isSubagent := ev.ParentToolUseID != nil && *ev.ParentToolUseID != ""
 		for _, blk := range ev.Message.Content {
 			switch blk.Type {
 			case "thinking":
-				if strings.TrimSpace(blk.Thinking) != "" {
+				if !isSubagent && strings.TrimSpace(blk.Thinking) != "" {
 					h.emit(NormalizedEvent{Kind: EventThought, Body: blk.Thinking})
 				}
 			case "tool_use":
@@ -217,12 +250,13 @@ func (h *claudeHandle) handleLine(line []byte) {
 					Parameter:  param,
 				})
 			case "text":
-				if strings.TrimSpace(blk.Text) != "" {
+				if !isSubagent && strings.TrimSpace(blk.Text) != "" {
 					h.emit(NormalizedEvent{Kind: EventText, Body: blk.Text})
 				}
 			}
 		}
 	case "user":
+		h.proc.cancelExitGrace()
 		if ev.Message == nil || h.emit == nil {
 			return
 		}
@@ -247,10 +281,9 @@ func (h *claudeHandle) handleLine(line []byte) {
 			})
 		}
 	case "result":
-		// Claude can fold mid-tool steers into the active Turn and emit a single
-		// result for multiple stdin user messages (or emit a second result for an
-		// already-queued stdin message before EOF). Close stdin on the first result
-		// and keep reading stdout until exit so Wait() never hangs.
+		// Close stdin at the first result and read stdout until exit. Only arm the
+		// exit grace kill timer if no non-bash background subagent tasks are active;
+		// any subsequent init/assistant/user event cancels the timer until the next result.
 		h.mu.Lock()
 		h.sawResult = true
 		if ev.Result != "" {
@@ -268,8 +301,13 @@ func (h *claudeHandle) handleLine(line []byte) {
 		} else {
 			h.lastErr = ""
 		}
+		bgActive := h.bgNonBashActive
 		h.mu.Unlock()
-		h.proc.scheduleExitGrace()
+		if bgActive {
+			h.proc.closeStdin()
+		} else {
+			h.proc.scheduleExitGrace()
+		}
 	}
 }
 

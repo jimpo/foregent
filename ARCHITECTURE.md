@@ -239,7 +239,7 @@ type RunHandle interface {
 | Harness | Command & Protocol | Resume | Steer | Stop |
 |---|---|---|---|---|
 | **`agy`** | `agy --no-server --input-format stream-json --output-format stream-json --dangerously-skip-permissions [--model ...] -p=` (emits `init`, `step_update`, `result`) | `--resume <id>` | Write NDJSON user message to stdin (processed at end of current sub-turn; stdin closes under mutex at `result` if no steer queued) | `SIGINT` to process group / close stdin |
-| **`claude`** | `claude -p --input-format stream-json --output-format stream-json --verbose --permission-mode bypassPermissions [--model ...]` | `--resume <id>` | Write NDJSON `user` message to stdin (same stdin-close mutex at `result`) | `SIGINT` to process group / close stdin |
+| **`claude`** | `claude -p --input-format stream-json --output-format stream-json --verbose --permission-mode bypassPermissions [--model ...]` | `--resume <id>` | Write NDJSON `user` message to stdin (closes stdin at first `result` and reads stdout to exit; cancels exit grace timer on follow-up turns or active subagents) | `SIGINT` to process group / close stdin |
 | **`codex`** | `codex app-server` (JSON-RPC over stdio; `approvalPolicy: "never"`, `sandbox: "danger-full-access"`, answers all server requests) | `thread/resume` | `turn/steer` (with `expectedTurnId`) | `turn/interrupt` |
 | **`pi`** | `pi --mode rpc --approve [--model ...]` (JSON-lines over stdio; waits for `agent_settled`) | `--session <id>` / `--session-id <id>` | `{"type":"steer","message":...}` | `{"type":"abort"}` |
 

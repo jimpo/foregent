@@ -50,11 +50,12 @@ func (p *Pi) Start(ctx context.Context, req RunRequest, emit func(NormalizedEven
 		settled:    make(chan struct{}),
 	}
 
-	proc, err := startStdioProc(p.Binary, args, req, h.handleLine, h.closePending)
+	proc, err := newStdioProc(p.Binary, args, req)
 	if err != nil {
 		return nil, err
 	}
 	h.proc = proc
+	proc.start(h.handleLine, h.closePending)
 
 	if err := h.sendInitialPrompt(ctx, req.Prompt); err != nil {
 		return nil, proc.abortStartup(err)

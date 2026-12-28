@@ -139,20 +139,20 @@ type stdioProc struct {
 	mu          sync.Mutex
 	stdinClosed bool
 	exitTimer   *time.Timer
+	graceKilled bool
 	stderrBuf   strings.Builder
 	cmdErr      error
 	readErr     error
 
+	stdoutR *io.PipeReader
+	stdoutW *io.PipeWriter
+	stderrR *io.PipeReader
+	stderrW *io.PipeWriter
+
 	done chan struct{}
 }
 
-func startStdioProc(
-	binary string,
-	args []string,
-	req RunRequest,
-	onLine func([]byte),
-	onExit func(),
-) (*stdioProc, error) {
+func newStdioProc(binary string, args []string, req RunRequest) (*stdioProc, error) {
 	cmd := exec.Command(binary, args...)
 	cmd.Dir = req.WorkDir
 	cmd.Env = MergeEnv(req.Env)
@@ -180,15 +180,23 @@ func startStdioProc(
 		logFile, _ = os.OpenFile(req.RawLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	}
 
-	p := &stdioProc{
+	return &stdioProc{
 		cmd:       cmd,
 		stdin:     stdin,
 		stdinCh:   make(chan []byte, 64),
 		logFile:   logFile,
 		exitGrace: defaultExitGrace,
+		stdoutR:   stdoutR,
+		stdoutW:   stdoutW,
+		stderrR:   stderrR,
+		stderrW:   stderrW,
 		done:      make(chan struct{}),
-	}
+	}, nil
+}
 
+// start launches stdin/stdout/stderr goroutines. Callers MUST store the *stdioProc
+// reference on their handle before calling start so onLine never races with assignment.
+func (p *stdioProc) start(onLine func([]byte), onExit func()) {
 	go func() {
 		defer p.stdin.Close()
 		for line := range p.stdinCh {
@@ -218,7 +226,7 @@ func startStdioProc(
 		stderrDone := make(chan struct{})
 		go func() {
 			defer close(stderrDone)
-			_ = ReadLines(stderrR, func(line []byte) {
+			_ = ReadLines(p.stderrR, func(line []byte) {
 				p.mu.Lock()
 				if p.stderrBuf.Len() < 4096 {
 					p.stderrBuf.Write(line)
@@ -230,7 +238,7 @@ func startStdioProc(
 
 		stdoutDone := make(chan error, 1)
 		go func() {
-			stdoutDone <- ReadLines(stdoutR, func(line []byte) {
+			stdoutDone <- ReadLines(p.stdoutR, func(line []byte) {
 				if p.logFile != nil {
 					_, _ = p.logFile.Write(line)
 					_, _ = p.logFile.Write([]byte{'\n'})
@@ -246,20 +254,18 @@ func startStdioProc(
 		p.closeStdinLocked()
 		p.mu.Unlock()
 
-		_ = stdoutW.Close()
-		_ = stderrW.Close()
+		_ = p.stdoutW.Close()
+		_ = p.stderrW.Close()
 		readErr := <-stdoutDone
 		<-stderrDone
-		_ = stdoutR.Close()
-		_ = stderrR.Close()
+		_ = p.stdoutR.Close()
+		_ = p.stderrR.Close()
 
 		p.mu.Lock()
 		p.cmdErr = cmdErr
 		p.readErr = readErr
 		p.mu.Unlock()
 	}()
-
-	return p, nil
 }
 
 func (p *stdioProc) sendLine(line []byte) error {
@@ -301,16 +307,37 @@ func (p *stdioProc) isStdinClosed() bool {
 func (p *stdioProc) scheduleExitGrace() {
 	p.mu.Lock()
 	p.closeStdinLocked()
-	if p.exitTimer == nil {
-		grace := p.exitGrace
-		if grace <= 0 {
-			grace = defaultExitGrace
-		}
-		p.exitTimer = time.AfterFunc(grace, func() {
-			SignalProcessGroup(p.cmd, syscall.SIGKILL)
-		})
+	if p.exitTimer != nil {
+		p.exitTimer.Stop()
+	}
+	grace := p.exitGrace
+	if grace <= 0 {
+		grace = defaultExitGrace
+	}
+	p.exitTimer = time.AfterFunc(grace, func() {
+		p.mu.Lock()
+		p.graceKilled = true
+		p.mu.Unlock()
+		SignalProcessGroup(p.cmd, syscall.SIGKILL)
+	})
+	p.mu.Unlock()
+}
+
+// cancelExitGrace stops an armed post-result exit timer (e.g. when Claude starts
+// a follow-up turn for an already-queued steer or background subagent).
+func (p *stdioProc) cancelExitGrace() {
+	p.mu.Lock()
+	if p.exitTimer != nil {
+		p.exitTimer.Stop()
+		p.exitTimer = nil
 	}
 	p.mu.Unlock()
+}
+
+func (p *stdioProc) wasGraceKilled() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.graceKilled
 }
 
 func (p *stdioProc) stop() {

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestClaudeCombinedSteerSingleResultAndToolEvents(t *testing.T) {
@@ -230,5 +231,147 @@ exit 1
 	_, err := NewPi(script).Start(context.Background(), RunRequest{WorkDir: tmp, Prompt: "go", ResumeSessionID: "bad-id"}, nil)
 	if err == nil || !strings.Contains(err.Error(), "No session found matching bad-id") {
 		t.Fatalf("expected stderr preserved in startup error, got %v", err)
+	}
+}
+
+func TestClaudeExitGraceCanceledOnSecondTurnAndSubagentTextIgnored(t *testing.T) {
+	tmp := t.TempDir()
+	script := filepath.Join(tmp, "fake-claude-turn2")
+	// Emits result 1 (which arms exitGrace), then starts turn 2 (system/init cancels timer)
+	// which sleeps longer than exitGrace (150ms vs 350ms), emits subagent text (ignored),
+	// then emits result 2 and exits cleanly.
+	code := `#!/bin/sh
+echo '{"type":"system","subtype":"init","session_id":"c-t2"}'
+echo '{"type":"assistant","session_id":"c-t2","parent_tool_use_id":"toolu_sub","message":{"role":"assistant","content":[{"type":"text","text":"CHILD-ONLY"}]}}'
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"c-t2","result":"FIRST"}'
+sleep 0.05
+echo '{"type":"system","subtype":"init","session_id":"c-t2"}'
+sleep 0.35
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"c-t2","result":"SECOND"}'
+`
+	if err := os.WriteFile(script, []byte(code), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var texts []string
+	h, err := NewClaude(script).Start(context.Background(), RunRequest{WorkDir: tmp, Prompt: "go"}, func(ev NormalizedEvent) {
+		if ev.Kind == EventText {
+			mu.Lock()
+			texts = append(texts, ev.Body)
+			mu.Unlock()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := h.(*claudeHandle)
+	ch.proc.mu.Lock()
+	ch.proc.exitGrace = 150 * time.Millisecond
+	ch.proc.mu.Unlock()
+
+	res, err := h.Wait()
+	if err != nil {
+		t.Fatalf("second turn should not be killed by exitGrace: %v", err)
+	}
+	if res.FinalText != "SECOND" {
+		t.Fatalf("FinalText = %q, want SECOND", res.FinalText)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, txt := range texts {
+		if strings.Contains(txt, "CHILD-ONLY") {
+			t.Fatalf("subagent text leaked to parent timeline: %v", texts)
+		}
+	}
+}
+
+func TestClaudeAndAgyGraceKillAfterSuccessReturnsOK(t *testing.T) {
+	// Fake processes that emit a clean SUCCESS result and then ignore stdin EOF.
+	t.Run("claude", func(t *testing.T) {
+		tmp := t.TempDir()
+		script := filepath.Join(tmp, "fake-claude-hang")
+		code := `#!/bin/sh
+sleep 0.05
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"c-eof","result":"ok-claude"}'
+sleep 30
+`
+		if err := os.WriteFile(script, []byte(code), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		h, err := NewClaude(script).Start(context.Background(), RunRequest{WorkDir: tmp, Prompt: "go"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch := h.(*claudeHandle)
+		ch.proc.mu.Lock()
+		ch.proc.exitGrace = 150 * time.Millisecond
+		ch.proc.mu.Unlock()
+
+		res, err := h.Wait()
+		if err != nil || res.FinalText != "ok-claude" {
+			t.Fatalf("expected clean success after grace kill, got res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("agy", func(t *testing.T) {
+		tmp := t.TempDir()
+		script := filepath.Join(tmp, "fake-agy-hang")
+		code := `#!/bin/sh
+sleep 0.05
+echo '{"event":"result","result":{"conversation_id":"a-eof","status":"SUCCESS","response":"ok-agy"}}'
+sleep 30
+`
+		if err := os.WriteFile(script, []byte(code), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		h, err := NewAgy(script).Start(context.Background(), RunRequest{WorkDir: tmp, Prompt: "go"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ah := h.(*agyHandle)
+		ah.proc.mu.Lock()
+		ah.proc.exitGrace = 150 * time.Millisecond
+		ah.proc.mu.Unlock()
+
+		res, err := h.Wait()
+		if err != nil || res.FinalText != "ok-agy" {
+			t.Fatalf("expected clean success after grace kill, got res=%+v err=%v", res, err)
+		}
+	})
+}
+
+func TestPiSteerResponseAfterSettledRejected(t *testing.T) {
+	tmp := t.TempDir()
+	script := filepath.Join(tmp, "fake-pi-race")
+	// Sends agent_settled BEFORE the steer response so pi.go's AfterSettled check fires.
+	code := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      echo '{"id":"req-1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-r"}}'
+      ;;
+    *'"type":"prompt"'*)
+      echo '{"id":"req-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+      ;;
+    *'"type":"steer"'*)
+      echo '{"type":"agent_settled","aborted":false}'
+      echo '{"id":"req-3","type":"response","command":"steer","success":true}'
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(script, []byte(code), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewPi(script).Start(context.Background(), RunRequest{WorkDir: tmp, Prompt: "go"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Steer(context.Background(), "racing steer"); err == nil {
+		t.Fatal("expected Steer to return error when agent_settled preceded steer response")
+	}
+	if _, err := h.Wait(); err != nil {
+		t.Fatalf("Wait: %v", err)
 	}
 }
