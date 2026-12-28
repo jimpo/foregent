@@ -200,3 +200,95 @@ func TestE2E_ReplyWhileInitialQueuedFoldsIntoInitialPrompt(t *testing.T) {
 		t.Fatalf("folded prompt missing instructions or reply: %q", jim2Prompts[0])
 	}
 }
+
+// Regression test for Opus M1 Round 4 finding #2: a reply to a newly opened
+// Session queued behind a deferred cleanupPending folds into the new Session's
+// prompt instead of being rejected with "Issue is closing".
+func TestE2E_ReplyToNewSessionDuringDeferredCleanup(t *testing.T) {
+	turn1Started := make(chan struct{})
+	releaseTurn1 := make(chan struct{})
+
+	var mu sync.Mutex
+	var secondPrompt string
+
+	fh := &fakeHarness{
+		name: "agy",
+		run: func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) *fakeHandle {
+			mu.Lock()
+			first := secondPrompt == ""
+			mu.Unlock()
+			select {
+			case <-turn1Started:
+				mu.Lock()
+				secondPrompt = req.Prompt
+				mu.Unlock()
+				return &fakeHandle{
+					waitFn: func() (harness.RunResult, error) {
+						return harness.RunResult{HarnessSessionID: "t2", FinalText: "new session done"}, nil
+					},
+				}
+			default:
+				if first {
+					close(turn1Started)
+				}
+				return &fakeHandle{
+					waitFn: func() (harness.RunResult, error) {
+						<-releaseTurn1
+						return harness.RunResult{HarnessSessionID: "t1", FinalText: "first done"}, nil
+					},
+				}
+			}
+		},
+	}
+
+	env := setupE2E(t, singleRepoTOML, 2, fh)
+	env.sim.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-75", Title: "Cleanup overlap"})
+
+	if _, err := env.sim.DelegateIssue("JIM-75"); err != nil {
+		t.Fatal(err)
+	}
+	<-turn1Started
+
+	// App sets Done while Turn 1 active -> cleanupPending=true (deferred).
+	if err := env.sim.UpdateIssueState("JIM-75", "completed", env.sim.AppUserID); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	// User opens a new Session s2 and immediately replies in s2 while s1 is still finishing.
+	s2, err := env.sim.DelegateIssue("JIM-75")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if err := env.sim.PromptSession(s2, "Also update docs"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(releaseTurn1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	acts, err := env.sim.WaitForActivity(ctx, s2, func(list []sim.RecordedActivity) bool {
+		for _, a := range list {
+			if a.Content["type"] == "response" && a.Content["body"] == "new session done" {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		t.Fatalf("WaitForActivity(s2): %v (acts=%+v)", err, acts)
+	}
+	for _, a := range acts {
+		if a.Content["type"] == "error" {
+			t.Fatalf("unexpected error activity on new session s2: %+v", a)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(secondPrompt, "Also update docs") {
+		t.Fatalf("s2 prompt missing folded reply: %q", secondPrompt)
+	}
+}
