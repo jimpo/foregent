@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -380,12 +381,17 @@ func (g *GitManager) runGit(ctx context.Context, dir string, args ...string) (st
 	overrides := map[string]string{
 		"GIT_TERMINAL_PROMPT": "0",
 	}
-	// Pass GitHub auth via GIT_CONFIG_* env vars so tokens never appear in process argv.
+	// Append GitHub auth at the next GIT_CONFIG_COUNT index so inherited GIT_CONFIG_*
+	// entries (such as test URL rewrites) are preserved and tokens stay out of argv.
 	if g.GitHubToken != "" && g.RepoURLFunc == nil {
+		idx := 0
+		if cur, err := strconv.Atoi(os.Getenv("GIT_CONFIG_COUNT")); err == nil && cur > 0 {
+			idx = cur
+		}
 		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + g.GitHubToken))
-		overrides["GIT_CONFIG_COUNT"] = "1"
-		overrides["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraHeader"
-		overrides["GIT_CONFIG_VALUE_0"] = "AUTHORIZATION: basic " + basic
+		overrides["GIT_CONFIG_COUNT"] = strconv.Itoa(idx + 1)
+		overrides[fmt.Sprintf("GIT_CONFIG_KEY_%d", idx)] = "http.https://github.com/.extraHeader"
+		overrides[fmt.Sprintf("GIT_CONFIG_VALUE_%d", idx)] = "AUTHORIZATION: basic " + basic
 	}
 	cmd.Env = harness.MergeEnv(overrides)
 	harness.ConfigureProcessGroup(cmd)

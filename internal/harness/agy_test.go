@@ -153,3 +153,33 @@ sleep 30
 		t.Fatalf("Stop took too long: %v", time.Since(start))
 	}
 }
+
+func TestAgyOrphanedChildHoldingStdoutDoesNotHangWait(t *testing.T) {
+	tmp := t.TempDir()
+	script := filepath.Join(tmp, "fake-agy-orphan")
+	code := `#!/bin/sh
+echo '{"event":"init","conversation_id":"conv-orphan"}'
+sleep 30 &
+echo '{"event":"result","result":{"conversation_id":"conv-orphan","status":"SUCCESS","response":"done-before-orphan"}}'
+exit 0
+`
+	if err := os.WriteFile(script, []byte(code), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	h, err := NewAgy(script).Start(context.Background(), RunRequest{WorkDir: tmp, Prompt: "hi"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.Wait()
+	if err != nil {
+		t.Fatalf("Wait failed with orphan child: %v", err)
+	}
+	if res.FinalText != "done-before-orphan" {
+		t.Fatalf("FinalText = %q, want done-before-orphan", res.FinalText)
+	}
+	if time.Since(start) > 8*time.Second {
+		t.Fatalf("Wait hung on orphan child: %v", time.Since(start))
+	}
+}

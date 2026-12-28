@@ -11,7 +11,7 @@ import (
 
 const (
 	maxQueuedActivities = 64
-	maxPostAttempts     = 4
+	maxPostAttempts     = 5
 )
 
 type activityItem struct {
@@ -55,7 +55,7 @@ func NewSessionStreamer(poster ActivityPoster, logger *slog.Logger) *SessionStre
 	return &SessionStreamer{
 		poster:       poster,
 		logger:       logger,
-		retryBackoff: 200 * time.Millisecond,
+		retryBackoff: 500 * time.Millisecond,
 		queues:       make(map[string]*sessionQueue),
 	}
 }
@@ -197,7 +197,7 @@ func (s *SessionStreamer) postWithRetry(sessionID string, input linear.ActivityI
 			return
 		}
 		time.Sleep(delay)
-		delay *= 3
+		delay = min(delay*2, 10*time.Second)
 	}
 }
 

@@ -41,6 +41,7 @@ var knownHarnesses = map[string]bool{
 type turnSeqKey struct {
 	turnID string
 	seq    int64
+	isDone bool
 }
 
 // Options configures a Coordinator instance.
@@ -83,11 +84,13 @@ type Coordinator struct {
 	queued            []*queuedTurn            // wake-before-fork queue
 	pendingUnknown    map[string][]func()      // sessionID -> callbacks held during startup grace
 	pendingSteers     map[string]*pendingSteer // steerID -> steer info
+	steerSeq          uint64
 	pendingStops      map[string][]protocol.StopTurnFrame
 	pendingCleanups   map[string][]protocol.CleanupIssueFrame
 	stopRequested     map[string]bool // turnID -> stop requested before turn_done
+	dispatchingTurns  map[string]bool // turnID -> currently fetching token in dispatchStartTurn
 	dispatchedTurns   map[string]dispatchedTurn
-	inflightSeqs      map[turnSeqKey]struct{} // dedupes replayed unacked frames already in streamer
+	inflightSeqs      map[turnSeqKey]bool // false=in-flight, true=posted awaiting ack send
 	lastLinearWebhook time.Time
 	lastGitHubWebhook time.Time
 }
@@ -152,6 +155,7 @@ type issueState struct {
 	activeTurnID     string
 	activeSessionID  string
 	cleanupPending   bool
+	cleanupGen       uint64
 	cleanupTimer     *time.Timer
 	gen              uint64
 }
@@ -175,18 +179,19 @@ type queuedTurn struct {
 	issueKey        string
 	isInitial       bool
 	delegated       bool
-	prompt          string
+	prompt          string // populated for initial turns; follow-ups resolve rawMessage at dispatch
+	rawMessage      string // populated for follow-ups so resumeSessionID/prompt are resolved lazily
 	repo            config.RepoConfig
 	branchName      string
 	baseBranch      string
 	harness         string
 	model           string
-	resumeSessionID string
 	lastWaitReason  string
 }
 
 type pendingSteer struct {
 	steerID         string
+	order           uint64
 	turnID          string
 	linearSessionID string
 	issueKey        string
@@ -241,11 +246,12 @@ func New(opts Options) *Coordinator {
 		sessionIndex:    make(map[string]string),
 		pendingUnknown:  make(map[string][]func()),
 		pendingSteers:   make(map[string]*pendingSteer),
-		pendingStops:    make(map[string][]protocol.StopTurnFrame),
-		pendingCleanups: make(map[string][]protocol.CleanupIssueFrame),
-		stopRequested:   make(map[string]bool),
-		dispatchedTurns: make(map[string]dispatchedTurn),
-		inflightSeqs:    make(map[turnSeqKey]struct{}),
+		pendingStops:     make(map[string][]protocol.StopTurnFrame),
+		pendingCleanups:  make(map[string][]protocol.CleanupIssueFrame),
+		stopRequested:    make(map[string]bool),
+		dispatchingTurns: make(map[string]bool),
+		dispatchedTurns:  make(map[string]dispatchedTurn),
+		inflightSeqs:     make(map[turnSeqKey]bool),
 	}
 	c.debouncer = NewIssueDebouncer(debounceDelay, c.deliverDebouncedWake)
 
@@ -471,8 +477,13 @@ func (c *Coordinator) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	for _, fn := range unknownToRun {
-		go fn()
+	if len(unknownToRun) > 0 {
+		// Run held startup-grace replies in arrival order.
+		go func() {
+			for _, fn := range unknownToRun {
+				fn()
+			}
+		}()
 	}
 
 	if len(reportedIssues) > 0 && c.linear != nil {
@@ -507,11 +518,24 @@ func (c *Coordinator) reconcileRegister(wk *connectedWorker, reg protocol.Regist
 	}
 	c.workers[wk.id] = wk
 
+	pendingCleanupKeys := make(map[string]bool)
+	for _, cl := range c.pendingCleanups[wk.id] {
+		pendingCleanupKeys[cl.IssueKey] = true
+	}
+
 	workerActive := make(map[string]bool)
 	issueSeen := make(map[string]bool)
 
 	for _, s := range reg.Sessions {
 		if s.IssueKey == "" || s.LinearSessionID == "" {
+			continue
+		}
+		// Ignore stale sessions for Issues queued for cleanup on this worker.
+		if pendingCleanupKeys[s.IssueKey] {
+			continue
+		}
+		// Never steal Issue ownership from another Worker that is actively running a Turn.
+		if existing, ok := c.issues[s.IssueKey]; ok && existing.ownerWorkerID != "" && existing.ownerWorkerID != wk.id && existing.activeTurnID != "" {
 			continue
 		}
 		issueSeen[s.IssueKey] = true
@@ -584,12 +608,11 @@ func (c *Coordinator) reconcileRegister(wk *connectedWorker, reg protocol.Regist
 	}
 
 	// Clear any stale activeTurnID on issues owned by this worker that were neither
-	// reported active nor in dispatchedTurns (prevents permanent Worktree locks).
+	// reported active, currently dispatching, nor in dispatchedTurns.
 	for _, is := range c.issues {
 		if is.ownerWorkerID == wk.id && is.activeTurnID != "" && !workerActive[is.activeTurnID] {
-			if _, inDispatched := c.dispatchedTurns[is.activeTurnID]; !inDispatched {
-				is.activeTurnID = ""
-				is.activeSessionID = ""
+			if _, inDispatched := c.dispatchedTurns[is.activeTurnID]; !inDispatched && !c.dispatchingTurns[is.activeTurnID] {
+				c.clearActiveTurnLocked(is, is.activeSessionID)
 			}
 		}
 	}
@@ -603,8 +626,7 @@ func (c *Coordinator) reconcileRegister(wk *connectedWorker, reg protocol.Regist
 			delete(c.dispatchedTurns, turnID)
 			delete(c.stopRequested, turnID)
 			if is := c.issues[disp.frame.IssueKey]; is != nil && is.activeTurnID == turnID {
-				is.activeTurnID = ""
-				is.activeSessionID = ""
+				c.clearActiveTurnLocked(is, disp.frame.LinearSessionID)
 			}
 			c.streamer.Enqueue(linear.ActivityInput{
 				AgentSessionID: disp.frame.LinearSessionID,
@@ -661,9 +683,15 @@ func (c *Coordinator) reconcileTerminalIssues(issueKeys []string) {
 			continue
 		}
 		if linear.IsTerminalState(issue.State.Type) {
+			// Skip cleanup if a Turn is active (e.g. a valid @mention on a Done Issue
+			// or a direct-push Turn finishing after a reconnect).
+			c.mu.Lock()
+			active := c.issues[key] != nil && c.issues[key].activeTurnID != ""
+			c.mu.Unlock()
+			if active {
+				continue
+			}
 			c.logger.Info("cleaning up issue that became terminal while offline", "issue", key, "state", issue.State.Name)
-			// Defer if a turn is active so a direct-push agent that marked Done before a brief
-			// disconnect is not killed before posting its final response.
 			c.initiateCleanup(key, true)
 		}
 	}
@@ -698,8 +726,13 @@ func (c *Coordinator) handleWorkerFrame(workerID string, raw []byte) {
 }
 
 func (c *Coordinator) handleTurnEventLocked(workerID string, ev protocol.TurnEventFrame) {
-	key := turnSeqKey{turnID: ev.TurnID, seq: ev.Seq}
-	if _, dup := c.inflightSeqs[key]; dup {
+	key := turnSeqKey{turnID: ev.TurnID, seq: ev.Seq, isDone: false}
+	if posted, seen := c.inflightSeqs[key]; seen {
+		if posted {
+			if c.sendAckLocked(workerID, ev.TurnID, ev.Seq) {
+				delete(c.inflightSeqs, key)
+			}
+		}
 		return
 	}
 
@@ -732,20 +765,26 @@ func (c *Coordinator) handleTurnEventLocked(workerID string, ev protocol.TurnEve
 		return
 	}
 
-	c.inflightSeqs[key] = struct{}{}
+	c.inflightSeqs[key] = false
 	c.streamer.Enqueue(input, func() {
 		c.ackInflight(workerID, key)
 	})
 }
 
 func (c *Coordinator) handleTurnDoneLocked(workerID string, done protocol.TurnDoneFrame, scheduleNow bool) {
-	key := turnSeqKey{turnID: done.TurnID, seq: done.Seq}
-	if _, dup := c.inflightSeqs[key]; dup {
+	key := turnSeqKey{turnID: done.TurnID, seq: done.Seq, isDone: true}
+	if posted, seen := c.inflightSeqs[key]; seen {
+		if posted {
+			if c.sendAckLocked(workerID, done.TurnID, done.Seq) {
+				delete(c.inflightSeqs, key)
+			}
+		}
 		return
 	}
-	c.inflightSeqs[key] = struct{}{}
+	c.inflightSeqs[key] = false
 
 	delete(c.dispatchedTurns, done.TurnID)
+	delete(c.dispatchingTurns, done.TurnID)
 	delete(c.stopRequested, done.TurnID)
 	if wk, ok := c.workers[workerID]; ok {
 		delete(wk.activeTurns, done.TurnID)
@@ -761,20 +800,21 @@ func (c *Coordinator) handleTurnDoneLocked(workerID string, done protocol.TurnDo
 		if ss, ok := is.sessions[done.LinearSessionID]; ok && done.HarnessSessionID != "" {
 			ss.harnessSessionID = done.HarnessSessionID
 		}
-		if is.activeTurnID == done.TurnID {
-			is.activeTurnID = ""
-			is.activeSessionID = ""
-		}
 	}
 
-	// Any steer sent for this turn that never got a steer_result becomes a follow-up Turn,
+	// Convert unanswered steers for this turn into follow-up Turns in creation order,
 	// unless the turn was stopped or cleanup is pending.
+	var unanswered []*pendingSteer
 	for steerID, ps := range c.pendingSteers {
 		if ps.turnID == done.TurnID {
 			delete(c.pendingSteers, steerID)
-			if done.Status != protocol.StatusInterrupted && is != nil && !is.cleanupPending {
-				c.enqueueFollowUpLocked(is, ps.linearSessionID, ps.message)
-			}
+			unanswered = append(unanswered, ps)
+		}
+	}
+	sort.Slice(unanswered, func(i, j int) bool { return unanswered[i].order < unanswered[j].order })
+	if done.Status != protocol.StatusInterrupted && is != nil && !is.cleanupPending {
+		for _, ps := range unanswered {
+			c.enqueueFollowUpLocked(is, ps.linearSessionID, ps.message)
 		}
 	}
 
@@ -784,7 +824,6 @@ func (c *Coordinator) handleTurnDoneLocked(workerID string, done protocol.TurnDo
 
 	switch done.Status {
 	case protocol.StatusInterrupted:
-		// Post any partial text as a thought, then "Stopped." as the response (§5.3).
 		if strings.TrimSpace(done.FinalText) != "" {
 			c.streamer.Enqueue(linear.ActivityInput{
 				AgentSessionID: done.LinearSessionID,
@@ -815,21 +854,36 @@ func (c *Coordinator) handleTurnDoneLocked(workerID string, done protocol.TurnDo
 		}, ack)
 	}
 
-	if is != nil && is.cleanupPending && is.activeTurnID == "" {
-		if is.cleanupTimer != nil {
-			is.cleanupTimer.Stop()
-			is.cleanupTimer = nil
+	if is != nil && is.activeTurnID == done.TurnID {
+		if c.clearActiveTurnLocked(is, done.LinearSessionID) {
+			return
 		}
-		sessionID := done.LinearSessionID
-		ik := is.issueKey
-		gen := is.gen
-		go c.flushAndCleanup(ik, sessionID, gen)
-		return
 	}
 
 	if scheduleNow {
 		c.scheduleLocked()
 	}
+}
+
+// clearActiveTurnLocked releases an Issue's active Turn lock and triggers
+// flushAndCleanup if cleanupPending is set. Returns true if cleanup was started.
+func (c *Coordinator) clearActiveTurnLocked(is *issueState, sessionID string) bool {
+	if is == nil {
+		return false
+	}
+	is.activeTurnID = ""
+	is.activeSessionID = ""
+	if is.cleanupPending {
+		if is.cleanupTimer != nil {
+			is.cleanupTimer.Stop()
+			is.cleanupTimer = nil
+		}
+		ik := is.issueKey
+		gen := is.cleanupGen
+		go c.flushAndCleanup(ik, sessionID, gen)
+		return true
+	}
+	return false
 }
 
 func (c *Coordinator) handleSteerResult(sr protocol.SteerResultFrame) {
@@ -851,18 +905,23 @@ func (c *Coordinator) handleSteerResult(sr protocol.SteerResultFrame) {
 func (c *Coordinator) ackInflight(workerID string, key turnSeqKey) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.inflightSeqs, key)
-	c.sendAckLocked(workerID, key.turnID, key.seq)
+	if c.sendAckLocked(workerID, key.turnID, key.seq) {
+		delete(c.inflightSeqs, key)
+	} else {
+		// Worker offline: mark posted=true so replay sends ack immediately without double-posting.
+		c.inflightSeqs[key] = true
+	}
 }
 
-func (c *Coordinator) sendAckLocked(workerID, turnID string, seq int64) {
+func (c *Coordinator) sendAckLocked(workerID, turnID string, seq int64) bool {
 	if wk, ok := c.workers[workerID]; ok {
-		wk.enqueueLocked(protocol.AckFrame{
+		return wk.enqueueLocked(protocol.AckFrame{
 			Type:   protocol.TypeAck,
 			TurnID: turnID,
 			Seq:    seq,
 		})
 	}
+	return false
 }
 
 func (c *Coordinator) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
@@ -1112,6 +1171,31 @@ func (c *Coordinator) handleSessionPrompted(p *linear.WebhookPayload) {
 		return
 	}
 
+	// If a previous initial dispatch failed due to an unknown Harness (ss.harness == ""),
+	// re-fetch the Issue so the user can fix the [harness=...] tag and retry in-place.
+	if ss.harness == "" {
+		repo, ok := c.cfg.Repos[is.repoName]
+		whIssue := p.AgentSession.Issue
+		c.mu.Unlock()
+		if !ok {
+			c.postRepoElicitation(sessionID)
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		freshIssue := c.hydrateOrFallbackIssue(ctx, whIssue)
+		cancel()
+		tags := ParseIssueTags(freshIssue.Description)
+		c.mu.Lock()
+		if is2, ok2 := c.issues[issueKey]; ok2 {
+			if ss2, ok3 := is2.sessions[sessionID]; ok3 {
+				ss2.cachedIssue = freshIssue
+				c.dispatchInitialTurnLocked(is2, ss2, repo, tags.BaseBranch, freshIssue, tags, ss2.cachedGuidance, !ss2.delegated, ss2.cachedTrigger)
+			}
+		}
+		c.mu.Unlock()
+		return
+	}
+
 	actor := ""
 	if p.AgentActivity != nil && p.AgentActivity.User != nil {
 		actor = p.AgentActivity.User.Name
@@ -1297,8 +1381,10 @@ func (c *Coordinator) deliverMessageToSessionLocked(is *issueState, sessionID, m
 		wk := c.workers[is.ownerWorkerID]
 		if wk != nil {
 			steerID := newID("steer")
+			c.steerSeq++
 			c.pendingSteers[steerID] = &pendingSteer{
 				steerID:         steerID,
+				order:           c.steerSeq,
 				turnID:          is.activeTurnID,
 				linearSessionID: sessionID,
 				issueKey:        is.issueKey,
@@ -1330,36 +1416,27 @@ func (c *Coordinator) enqueueFollowUpLocked(is *issueState, sessionID, message s
 		return
 	}
 
-	prompt := message
-	isInitial := false
-	// If the first Turn failed before establishing a Harness Thread, rebuild the full
-	// initial prompt with instructions and Issue context so retry has complete context.
-	if ss.harnessSessionID == "" && ss.cachedIssue != nil {
-		prompt = BuildInitialPrompt(repo, ss.cachedIssue, is.branchName, is.baseBranch, ss.cachedGuidance, !ss.delegated, ss.cachedTrigger) + "\n\n" + message
-		isInitial = true
-	}
-
+	// Store rawMessage and resolve prompt + resumeSessionID lazily at dispatch time in
+	// scheduleLocked so a reply queued while Turn 1 is still starting resumes Turn 1's
+	// Harness Thread instead of repeating the initial prompt.
 	qt := &queuedTurn{
 		linearSessionID: sessionID,
 		issueKey:        is.issueKey,
-		isInitial:       isInitial,
+		isInitial:       false,
 		delegated:       ss.delegated,
-		prompt:          prompt,
+		rawMessage:      message,
 		repo:            repo,
 		branchName:      is.branchName,
 		baseBranch:      is.baseBranch,
 		harness:         ss.harness,
 		model:           ss.model,
-		resumeSessionID: ss.harnessSessionID,
 	}
 	// Wake-before-fork: follow-ups ahead of initial turns, FIFO within each tier.
 	idx := len(c.queued)
-	if !isInitial {
-		for i, existing := range c.queued {
-			if existing.isInitial {
-				idx = i
-				break
-			}
+	for i, existing := range c.queued {
+		if existing.isInitial {
+			idx = i
+			break
 		}
 	}
 	c.queued = append(c.queued, nil)
@@ -1423,6 +1500,7 @@ func (c *Coordinator) initiateCleanup(issueKey string, deferIfActive bool) {
 	}
 	is.gen++
 	gen := is.gen
+	is.cleanupGen = gen
 
 	filtered := c.queued[:0]
 	for _, qt := range c.queued {
@@ -1547,21 +1625,38 @@ func (c *Coordinator) scheduleLocked() {
 		is.activeTurnID = turnID
 		is.activeSessionID = qt.linearSessionID
 		wk.activeTurns[turnID] = qt.issueKey
+		c.dispatchingTurns[turnID] = true
+
+		// Resolve prompt and resumeSessionID lazily at dispatch time.
+		prompt := qt.prompt
+		isInitial := qt.isInitial
+		resumeID := ""
+		if ss := is.sessions[qt.linearSessionID]; ss != nil {
+			resumeID = ss.harnessSessionID
+			if !qt.isInitial {
+				if resumeID == "" && ss.cachedIssue != nil {
+					prompt = BuildInitialPrompt(qt.repo, ss.cachedIssue, is.branchName, is.baseBranch, ss.cachedGuidance, !ss.delegated, ss.cachedTrigger) + "\n\n" + qt.rawMessage
+					isInitial = true
+				} else {
+					prompt = qt.rawMessage
+				}
+			}
+		}
 
 		frame := protocol.StartTurnFrame{
 			Type:            protocol.TypeStartTurn,
 			LinearSessionID: qt.linearSessionID,
 			TurnID:          turnID,
 			IssueKey:        qt.issueKey,
-			IsInitial:       qt.isInitial,
+			IsInitial:       isInitial,
 			Delegated:       qt.delegated,
-			Prompt:          qt.prompt,
+			Prompt:          prompt,
 			RepoSpec:        toRepoSpec(qt.repo),
 			BranchName:      qt.branchName,
 			BaseBranch:      qt.baseBranch,
 			Harness:         qt.harness,
 			Model:           qt.model,
-			ResumeSessionID: qt.resumeSessionID,
+			ResumeSessionID: resumeID,
 		}
 
 		go c.dispatchStartTurn(wk.id, frame)
@@ -1587,20 +1682,30 @@ func (c *Coordinator) dispatchStartTurn(workerID string, frame protocol.StartTur
 	frame.Env = env
 
 	c.mu.Lock()
+	delete(c.dispatchingTurns, frame.TurnID)
+	is := c.issues[frame.IssueKey]
+	if is == nil || is.activeTurnID != frame.TurnID {
+		// Stale dispatch (e.g. issue cleaned up or ownership changed while fetching token).
+		if wk, ok := c.workers[workerID]; ok {
+			delete(wk.activeTurns, frame.TurnID)
+		}
+		delete(c.stopRequested, frame.TurnID)
+		c.scheduleLocked()
+		c.mu.Unlock()
+		return
+	}
 	if c.stopRequested[frame.TurnID] {
 		delete(c.stopRequested, frame.TurnID)
 		if wk, ok := c.workers[workerID]; ok {
 			delete(wk.activeTurns, frame.TurnID)
 		}
-		if is := c.issues[frame.IssueKey]; is != nil && is.activeTurnID == frame.TurnID {
-			is.activeTurnID = ""
-			is.activeSessionID = ""
-		}
 		c.streamer.Enqueue(linear.ActivityInput{
 			AgentSessionID: frame.LinearSessionID,
 			Content:        map[string]any{"type": "response", "body": "Stopped."},
 		}, nil)
-		c.scheduleLocked()
+		if !c.clearActiveTurnLocked(is, frame.LinearSessionID) {
+			c.scheduleLocked()
+		}
 		c.mu.Unlock()
 		return
 	}
@@ -1613,15 +1718,18 @@ func (c *Coordinator) dispatchStartTurn(workerID string, frame protocol.StartTur
 
 func (c *Coordinator) failDispatch(workerID string, frame protocol.StartTurnFrame, errMsg string) {
 	c.mu.Lock()
+	delete(c.dispatchingTurns, frame.TurnID)
 	delete(c.stopRequested, frame.TurnID)
 	if wk, ok := c.workers[workerID]; ok {
 		delete(wk.activeTurns, frame.TurnID)
 	}
-	if is := c.issues[frame.IssueKey]; is != nil && is.activeTurnID == frame.TurnID {
-		is.activeTurnID = ""
-		is.activeSessionID = ""
-	}
 	c.postError(frame.LinearSessionID, errMsg)
+	if is := c.issues[frame.IssueKey]; is != nil && is.activeTurnID == frame.TurnID {
+		if c.clearActiveTurnLocked(is, frame.LinearSessionID) {
+			c.mu.Unlock()
+			return
+		}
+	}
 	c.scheduleLocked()
 	c.mu.Unlock()
 }

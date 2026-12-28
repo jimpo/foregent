@@ -24,17 +24,20 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("linear graphql HTTP %d: %s", e.StatusCode, e.Body)
 }
 
-// IsRetryable reports whether err is a transient network error, 429, or 5xx.
+// IsRetryable reports whether err is a transient network error, 429, 5xx, or Linear RATELIMITED.
 func IsRetryable(err error) bool {
 	if err == nil {
 		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "RATELIMITED") {
+		return true
 	}
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) {
 		return httpErr.StatusCode == http.StatusTooManyRequests || httpErr.StatusCode >= 500
 	}
-	// GraphQL application errors are returned as plain errors with "linear graphql error:" prefix.
-	if strings.Contains(err.Error(), "linear graphql error:") || strings.Contains(err.Error(), "returned success=false") {
+	if strings.Contains(msg, "linear graphql error:") || strings.Contains(msg, "returned success=false") {
 		return false
 	}
 	return true

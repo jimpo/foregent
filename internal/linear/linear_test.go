@@ -162,3 +162,12 @@ func TestWebhookFixtures(t *testing.T) {
 		t.Fatalf("expected stop signal from fixture: %+v", pStop)
 	}
 }
+
+func TestIsRetryableLinearRateLimit(t *testing.T) {
+	if !IsRetryable(&HTTPError{StatusCode: http.StatusBadRequest, Body: `{"errors":[{"extensions":{"code":"RATELIMITED"}}]}`}) {
+		t.Fatal("expected HTTP 400 RATELIMITED to be retryable")
+	}
+	if IsRetryable(&HTTPError{StatusCode: http.StatusBadRequest, Body: `{"errors":[{"message":"bad input"}]}`}) {
+		t.Fatal("expected plain HTTP 400 to be non-retryable")
+	}
+}

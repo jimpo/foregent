@@ -62,16 +62,19 @@ func (a *Agy) Start(ctx context.Context, req RunRequest, emit func(NormalizedEve
 	if err != nil {
 		return nil, fmt.Errorf("agy stdin pipe: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("agy stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, fmt.Errorf("agy stderr pipe: %w", err)
-	}
+	// Use io.Pipe for stdout/stderr instead of StdoutPipe/StderrPipe so cmd.Wait()
+	// can run first and enforce WaitDelay + process-group SIGKILL if an orphaned
+	// child holds stdout/stderr open after the leader exits.
+	stdoutR, stdoutW := io.Pipe()
+	stderrR, stderrW := io.Pipe()
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
 	if err := cmd.Start(); err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 		return nil, fmt.Errorf("start agy: %w", err)
 	}
 
@@ -93,12 +96,15 @@ func (a *Agy) Start(ctx context.Context, req RunRequest, emit func(NormalizedEve
 		stepText:      make(map[int]*strings.Builder),
 	}
 
-	// Queue initial prompt non-blockingly so Start never blocks if agy stalls before reading stdin.
 	line, err := encodeAgyUserMessage(req.Prompt)
 	if err != nil {
 		_ = stdin.Close()
 		SignalProcessGroup(cmd, syscall.SIGKILL)
 		_ = cmd.Wait()
+		_ = stdoutW.Close()
+		_ = stderrW.Close()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
 		if logFile != nil {
 			_ = logFile.Close()
 		}
@@ -107,7 +113,7 @@ func (a *Agy) Start(ctx context.Context, req RunRequest, emit func(NormalizedEve
 	h.stdinCh <- line
 
 	go h.stdinLoop()
-	go h.run(stdout, stderr)
+	go h.run(stdoutR, stdoutW, stderrR, stderrW)
 	return h, nil
 }
 
@@ -221,7 +227,7 @@ func (h *agyHandle) Wait() (RunResult, error) {
 	return res, nil
 }
 
-func (h *agyHandle) run(stdout, stderr io.ReadCloser) {
+func (h *agyHandle) run(stdoutR *io.PipeReader, stdoutW *io.PipeWriter, stderrR *io.PipeReader, stderrW *io.PipeWriter) {
 	defer close(h.done)
 	defer func() {
 		if h.logFile != nil {
@@ -233,7 +239,7 @@ func (h *agyHandle) run(stdout, stderr io.ReadCloser) {
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
-		_ = ReadLines(stderr, func(line []byte) {
+		_ = ReadLines(stderrR, func(line []byte) {
 			if stderrBuf.Len() < 4096 {
 				stderrBuf.Write(line)
 				stderrBuf.WriteByte('\n')
@@ -241,11 +247,9 @@ func (h *agyHandle) run(stdout, stderr io.ReadCloser) {
 		})
 	}()
 
-	// Monitor stdout reading in a goroutine so Wait() cannot hang if an orphaned
-	// background child keeps stdout open after the leader exits.
 	stdoutDone := make(chan error, 1)
 	go func() {
-		stdoutDone <- ReadLines(stdout, func(line []byte) {
+		stdoutDone <- ReadLines(stdoutR, func(line []byte) {
 			if h.logFile != nil {
 				_, _ = h.logFile.Write(line)
 				_, _ = h.logFile.Write([]byte{'\n'})
@@ -254,19 +258,21 @@ func (h *agyHandle) run(stdout, stderr io.ReadCloser) {
 		})
 	}()
 
-	// Wait for stdout EOF first (normal path); if process is stopped, StopProcessGroup kills the group.
-	readErr := <-stdoutDone
+	// Wait for the leader process first; Go enforces cmd.WaitDelay if an orphaned
+	// grandchild still holds the pipe open, then we kill the process group and close pipes.
+	cmdErr := h.cmd.Wait()
+	SignalProcessGroup(h.cmd, syscall.SIGKILL)
 
 	h.mu.Lock()
 	h.closeStdinLocked()
 	h.mu.Unlock()
 
-	cmdErr := h.cmd.Wait()
-	// Kill any lingering children in the process group that may still hold stderr open.
-	SignalProcessGroup(h.cmd, syscall.SIGKILL)
-	_ = stdout.Close()
-	_ = stderr.Close()
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+	readErr := <-stdoutDone
 	<-stderrDone
+	_ = stdoutR.Close()
+	_ = stderrR.Close()
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -276,6 +282,11 @@ func (h *agyHandle) run(stdout, stderr io.ReadCloser) {
 	if readErr != nil {
 		h.waitErr = readErr
 		return
+	}
+	// If WaitDelay fired only because an orphaned background child kept stdout open
+	// after agy already emitted a clean SUCCESS result, treat the turn as completed.
+	if errors.Is(cmdErr, exec.ErrWaitDelay) && h.sawResult && h.lastErr == "" && h.pendingTurns <= 0 {
+		cmdErr = nil
 	}
 	if cmdErr != nil {
 		if h.lastErr != "" {

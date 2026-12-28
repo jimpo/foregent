@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -59,11 +60,13 @@ func LoadSessionStore(path string) (*SessionStore, []protocol.TurnDoneFrame, err
 	dirty := false
 	for id, sess := range s.data.Sessions {
 		if sess.ActiveTurnID != "" {
+			// Use math.MaxInt64 so a crash TurnDone can never collide with an in-flight
+			// TurnEvent (which starts at Seq: 1).
 			s.data.UnackedDone = append(s.data.UnackedDone, protocol.TurnDoneFrame{
 				Type:             protocol.TypeTurnDone,
 				LinearSessionID:  sess.LinearSessionID,
 				TurnID:           sess.ActiveTurnID,
-				Seq:              1,
+				Seq:              math.MaxInt64,
 				HarnessSessionID: sess.HarnessSessionID,
 				Status:           protocol.StatusFailed,
 				Error:            "worker restarted while turn was active",

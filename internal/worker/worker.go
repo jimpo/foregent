@@ -53,9 +53,10 @@ type Worker struct {
 	turnWG sync.WaitGroup
 
 	mu            sync.Mutex
-	activeTurns   map[string]*activeTurn // turn_id -> activeTurn
-	activeByIssue map[string]int         // issue_key -> count of live turns
-	seenTurns     map[string]struct{}    // recent/active turn_ids for start_turn idempotency
+	activeTurns   map[string]*activeTurn   // turn_id -> activeTurn
+	activeByIssue map[string]int           // issue_key -> count of live turns
+	cleaningIssue map[string]chan struct{} // issue_key -> closed when cleanup finishes
+	seenTurns     map[string]struct{}      // recent/active turn_ids for start_turn idempotency
 	seenOrder     []string
 	unackedEvents []protocol.TurnEventFrame
 	unackedBytes  int
@@ -146,6 +147,7 @@ func New(opts Options) (*Worker, error) {
 		harnesses:     harnesses,
 		activeTurns:   make(map[string]*activeTurn),
 		activeByIssue: make(map[string]int),
+		cleaningIssue: make(map[string]chan struct{}),
 		seenTurns:     make(map[string]struct{}),
 		unackedDone:   unackedDone,
 	}, nil
@@ -337,7 +339,9 @@ func (w *Worker) handleFrame(ctx context.Context, raw []byte) {
 	case protocol.TypeCleanupIssue:
 		var f protocol.CleanupIssueFrame
 		if err := json.Unmarshal(raw, &f); err == nil {
-			go w.handleCleanupIssue(ctx, f)
+			// Reserve cleanup synchronously under w.mu before launching the goroutine so
+			// a subsequent start_turn frame waits until cleanup completes.
+			w.startCleanupIssue(ctx, f)
 		}
 	default:
 		w.logger.Warn("unknown frame type from coordinator", "type", env.Type)
@@ -423,6 +427,28 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		w.mu.Unlock()
 	}()
 
+	// Wait for any in-flight cleanup_issue on the same Issue to complete BEFORE
+	// touching sessions.json or the Worktree.
+	for {
+		w.mu.Lock()
+		ch := w.cleaningIssue[f.IssueKey]
+		w.mu.Unlock()
+		if ch == nil {
+			break
+		}
+		select {
+		case <-ch:
+		case <-turnCtx.Done():
+			w.finishTurn(at, protocol.SessionInfo{
+				LinearSessionID: f.LinearSessionID,
+				IssueKey:        f.IssueKey,
+				Repo:            f.RepoSpec.Name,
+				Harness:         f.Harness,
+			}, protocol.StatusInterrupted, "", "")
+			return
+		}
+	}
+
 	// Persist active turn marker and full session metadata before doing any work.
 	sess, existed := w.sessions.Get(f.LinearSessionID)
 	if !existed {
@@ -465,7 +491,7 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 	setupOK := w.sessions.IsWorktreeSetupOK(f.RepoSpec.GitHub, f.IssueKey)
 	wtDir, freshSetup, err := w.git.EnsureWorktree(turnCtx, f.RepoSpec, f.IssueKey, f.BranchName, f.BaseBranch, setupOK)
 	if err != nil {
-		if at.isStopped() || errors.Is(err, context.Canceled) {
+		if at.isStopped() || errors.Is(err, context.Canceled) || turnCtx.Err() != nil {
 			w.finishTurn(at, sess, protocol.StatusInterrupted, "", "")
 			return
 		}
@@ -680,20 +706,36 @@ func (w *Worker) handleStopTurn(ctx context.Context, f protocol.StopTurnFrame) {
 	}
 }
 
-func (w *Worker) handleCleanupIssue(ctx context.Context, f protocol.CleanupIssueFrame) {
+func (w *Worker) startCleanupIssue(ctx context.Context, f protocol.CleanupIssueFrame) {
 	w.mu.Lock()
-	active := w.activeByIssue[f.IssueKey]
-	w.mu.Unlock()
-	if active > 0 {
+	if w.activeByIssue[f.IssueKey] > 0 {
+		active := w.activeByIssue[f.IssueKey]
+		w.mu.Unlock()
 		w.logger.Warn("refusing cleanup_issue while turn is active", "issue", f.IssueKey, "active_turns", active)
 		return
 	}
-	if err := w.git.CleanupWorktree(ctx, f.RepoGitHub, f.IssueKey, f.TeardownCmd); err != nil {
-		w.logger.Warn("cleanup worktree failed", "issue", f.IssueKey, "err", err)
+	if _, alreadyCleaning := w.cleaningIssue[f.IssueKey]; alreadyCleaning {
+		w.mu.Unlock()
+		return
 	}
-	if err := w.sessions.DeleteByIssue(f.RepoGitHub, f.IssueKey); err != nil {
-		w.logger.Warn("delete session metadata failed", "issue", f.IssueKey, "err", err)
-	}
+	done := make(chan struct{})
+	w.cleaningIssue[f.IssueKey] = done
+	w.mu.Unlock()
+
+	go func() {
+		defer func() {
+			w.mu.Lock()
+			delete(w.cleaningIssue, f.IssueKey)
+			close(done)
+			w.mu.Unlock()
+		}()
+		if err := w.git.CleanupWorktree(ctx, f.RepoGitHub, f.IssueKey, f.TeardownCmd); err != nil {
+			w.logger.Warn("cleanup worktree failed", "issue", f.IssueKey, "err", err)
+		}
+		if err := w.sessions.DeleteByIssue(f.RepoGitHub, f.IssueKey); err != nil {
+			w.logger.Warn("delete session metadata failed", "issue", f.IssueKey, "err", err)
+		}
+	}()
 }
 
 func (w *Worker) sendTurnEvent(ev protocol.TurnEventFrame) {

@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,14 +120,14 @@ func TestSessionStoreStaleActiveTurnConversion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(unacked) != 1 || unacked[0].TurnID != "turn-crash" || unacked[0].Status != protocol.StatusFailed {
-		t.Fatalf("expected 1 failed unacked turn_done, got %+v", unacked)
+	if len(unacked) != 1 || unacked[0].TurnID != "turn-crash" || unacked[0].Status != protocol.StatusFailed || unacked[0].Seq != math.MaxInt64 {
+		t.Fatalf("expected 1 failed unacked turn_done with Seq=MaxInt64, got %+v", unacked)
 	}
 	sess, ok := store2.Get("sess-1")
 	if !ok || sess.ActiveTurnID != "" {
 		t.Fatalf("expected ActiveTurnID cleared on disk, got %+v", sess)
 	}
-	if err := store2.AckTurnDone("turn-crash", 1); err != nil {
+	if err := store2.AckTurnDone("turn-crash", math.MaxInt64); err != nil {
 		t.Fatal(err)
 	}
 	_, unackedAfter, err := LoadSessionStore(path)

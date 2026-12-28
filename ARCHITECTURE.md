@@ -92,7 +92,7 @@ Foregent V3 distills practical lessons from running Foregent V2 alongside altern
 ### 5.1 Linear Authentication & Inbound Webhooks
 
 - **Authentication (`client_credentials`):** The Coordinator holds static `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` env vars, requests an `actor=app` Bearer token via `POST https://api.linear.app/oauth/token` (`grant_type=client_credentials`), caches it in memory, and refreshes proactively at least 1 day before its 30-day expiry (or on HTTP 401, coalescing concurrent refreshes) so injected Turn tokens outlive any Turn.
-- **Webhook verification & timing (`POST /webhooks/linear`):** Verify `Linear-Signature` (HMAC-SHA256 over raw request bytes using `LINEAR_WEBHOOK_SECRET`), reject ancient/future `webhookTimestamp` values (permitting Linear's retry window up to 7 hours while rejecting stale/replayed requests outside it), and deduplicate via a bounded ring buffer (`256` recent `Linear-Delivery` IDs, falling back to signature). Enqueue verified events and return `200` immediately (well inside Linear's 5s response timeout), performing GraphQL hydration asynchronously and posting the initial ephemeral `thought` immediately (inside Linear's 10s first-activity window).
+- **Webhook verification & timing (`POST /webhooks/linear`):** Verify `Linear-Signature` (HMAC-SHA256 over raw request bytes using `LINEAR_WEBHOOK_SECRET`), reject ancient/future `webhookTimestamp` values (permitting Linear's retry window up to 7 hours while rejecting stale/replayed requests outside it), and deduplicate via a bounded ring buffer (`256` recent entries keyed on both the verified HMAC signature and `Linear-Delivery`). Enqueue verified events and return `200` immediately (well inside Linear's 5s response timeout), performing GraphQL hydration asynchronously and posting the initial ephemeral `thought` immediately (inside Linear's 10s first-activity window).
 - **Self-event filtering:** Filter own-actor events (`viewer.id`) **only** for `Issue.update` title/description edits. Never filter `AgentSessionEvent`, terminal `Issue.update` state transitions, or `Issue.remove`, because agents use the app token to mark `direct-push` Issues `Done` and to delegate child Issues.
 - **Event handling:**
   - `AgentSessionEvent` (`created`):
@@ -203,7 +203,7 @@ All frames are JSON objects with a `type` discriminator:
 
 | Direction | `type` | Key Fields |
 |---|---|---|
-| Worker → Coordinator | `register` | `worker_id`, `tags[]`, `max_concurrent_runs`, `harnesses[]`, `cloned_repos[]`, `sessions[]` (`linear_session_id`, `issue_key`, `repo`, `harness`, `harness_session_id`, `delegated`, `created_at`, `active_turn_id?`), `unacked_events[]`, `unacked_done[]` |
+| Worker → Coordinator | `register` | `worker_id`, `tags[]`, `max_concurrent_runs`, `harnesses[]`, `cloned_repos[]`, `sessions[]` (`linear_session_id`, `issue_key`, `repo`, `harness`, `model`, `branch_name`, `base_branch`, `harness_session_id`, `delegated`, `created_at`, `active_turn_id?`), `unacked_events[]`, `unacked_done[]` |
 | Worker → Coordinator | `turn_event` | `linear_session_id`, `turn_id`, `seq`, `kind` (`thought` \| `action_start` \| `action_end` \| `error`), `tool_name?`, `tool_call_id?`, `parameter?`, `body?` |
 | Worker → Coordinator | `turn_done` | `linear_session_id`, `turn_id`, `seq`, `harness_session_id`, `status` (`completed` \| `interrupted` \| `failed`), `final_text?`, `error?` |
 | Worker → Coordinator | `steer_result` | `linear_session_id`, `turn_id`, `steer_id`, `accepted` |
@@ -238,7 +238,7 @@ type RunHandle interface {
 
 | Harness | Command & Protocol | Resume | Steer | Stop |
 |---|---|---|---|---|
-| **`agy`** | `agy -p --input-format stream-json --output-format stream-json --dangerously-skip-permissions [--model ...]` (emits `init`, `step_update`, `result`) | `--resume <id>` | Write NDJSON user message to stdin (processed at end of current sub-turn; stdin closes under mutex at `result` if no steer queued) | `SIGINT` to process group / close stdin |
+| **`agy`** | `agy --no-server --input-format stream-json --output-format stream-json --dangerously-skip-permissions [--model ...] -p=` (emits `init`, `step_update`, `result`) | `--resume <id>` | Write NDJSON user message to stdin (processed at end of current sub-turn; stdin closes under mutex at `result` if no steer queued) | `SIGINT` to process group / close stdin |
 | **`claude`** | `claude -p --input-format stream-json --output-format stream-json --verbose --permission-mode bypassPermissions [--model ...]` | `--resume <id>` | Write NDJSON `user` message to stdin (same stdin-close mutex at `result`) | `SIGINT` to process group / close stdin |
 | **`codex`** | `codex app-server` (JSON-RPC over stdio; `approvalPolicy: "never"`, `sandbox: "danger-full-access"`, answers all server requests) | `thread/resume` | `turn/steer` (with `expectedTurnId`) | `turn/interrupt` |
 | **`pi`** | `pi --mode rpc --approve [--model ...]` (JSON-lines over stdio; waits for `agent_settled`) | `--session <id>` / `--session-id <id>` | `{"type":"steer","message":...}` | `{"type":"abort"}` |
