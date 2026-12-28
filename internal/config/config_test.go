@@ -64,6 +64,7 @@ func TestParseValidationErrors(t *testing.T) {
 		{"bad merge policy", `[repos.a]` + "\n" + `github = "o/r"` + "\n" + `merge_policy = "automerge"`},
 		{"unknown key", `bogus = true` + "\n" + `[repos.a]` + "\n" + `github = "o/r"`},
 		{"bad dotfiles slug", `[repos.a]` + "\n" + `github = "o/r"` + "\n" + `[repos.a.dotfiles]` + "\n" + `repo = "bad"`},
+		{"duplicate github slug", `[repos.a]` + "\n" + `github = "Org/Repo"` + "\n" + `[repos.b]` + "\n" + `github = "org/repo"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,5 +72,19 @@ func TestParseValidationErrors(t *testing.T) {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestBotUsernameTrimmed(t *testing.T) {
+	cfg, err := Parse([]byte(`
+github_bot_username = "  foregent-bot  "
+[repos.a]
+github = "o/r"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GitHubBotUsername != "foregent-bot" {
+		t.Fatalf("GitHubBotUsername = %q, want trimmed", cfg.GitHubBotUsername)
 	}
 }

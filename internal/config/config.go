@@ -80,6 +80,7 @@ func Parse(data []byte) (*Config, error) {
 }
 
 func (c *Config) normalizeAndValidate() error {
+	c.GitHubBotUsername = strings.TrimSpace(c.GitHubBotUsername)
 	if c.DefaultHarness == "" {
 		c.DefaultHarness = "agy"
 	}
@@ -89,6 +90,7 @@ func (c *Config) normalizeAndValidate() error {
 	if len(c.Repos) == 0 {
 		return fmt.Errorf("config must define at least one [repos.<name>] entry")
 	}
+	seenGitHub := make(map[string]string, len(c.Repos))
 	for name, repo := range c.Repos {
 		if strings.TrimSpace(name) == "" {
 			return fmt.Errorf("repo name must not be empty")
@@ -97,6 +99,11 @@ func (c *Config) normalizeAndValidate() error {
 		if !isValidGitHubSlug(repo.GitHub) {
 			return fmt.Errorf("repo %q: github must be in owner/name format, got %q", name, repo.GitHub)
 		}
+		lowerGH := strings.ToLower(repo.GitHub)
+		if prev, dup := seenGitHub[lowerGH]; dup {
+			return fmt.Errorf("duplicate github repo %q in [repos.%s] and [repos.%s]", repo.GitHub, prev, name)
+		}
+		seenGitHub[lowerGH] = name
 		if repo.DefaultBranch == "" {
 			repo.DefaultBranch = "main"
 		}

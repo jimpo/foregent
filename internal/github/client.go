@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -21,33 +22,14 @@ const (
 
 var branchIssueKeyRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9]*-\d+`)
 
-// ExtractIssueKeys returns all unique upper-cased Linear Issue key candidates
-// (e.g. "JIM-42") found in a PR head branch name, preserving order.
-func ExtractIssueKeys(branch string) []string {
-	matches := branchIssueKeyRe.FindAllString(branch, -1)
-	if len(matches) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(matches))
-	out := make([]string, 0, len(matches))
-	for _, m := range matches {
-		u := strings.ToUpper(m)
-		if !seen[u] {
-			seen[u] = true
-			out = append(out, u)
-		}
-	}
-	return out
-}
-
 // ExtractIssueKey extracts the first Linear Issue key (upper-cased, e.g. "JIM-42")
 // from a PR head branch name, or "" if none is present.
 func ExtractIssueKey(branch string) string {
-	keys := ExtractIssueKeys(branch)
-	if len(keys) == 0 {
+	m := branchIssueKeyRe.FindString(branch)
+	if m == "" {
 		return ""
 	}
-	return keys[0]
+	return strings.ToUpper(m)
 }
 
 // PullRequestInfo is the minimal REST metadata needed for issue_comment lookup
@@ -74,6 +56,7 @@ type Client struct {
 	apiURL            string
 	token             string
 	httpClient        *http.Client
+	Logger            *slog.Logger
 	MergeabilityTries int
 	MergeabilityWait  time.Duration
 }
@@ -172,19 +155,15 @@ query($owner: String!, $name: String!, $base: String!) {
 `
 
 // ConflictingPRs queries open PRs targeting baseBranch in repoSlug and returns
-// only those matching trackedKeys (non-fork head repo) whose mergeability is
-// CONFLICTING or DIRTY. Retries while any tracked PR reports UNKNOWN.
-func (c *Client) ConflictingPRs(ctx context.Context, repoSlug, baseBranch string, trackedKeys []string) (map[string]ConflictingPR, error) {
-	if c.token == "" || len(trackedKeys) == 0 {
+// only non-fork PRs whose branch resolves to a tracked Issue key (via resolveKey)
+// and whose mergeability is CONFLICTING or DIRTY. Retries while any tracked PR reports UNKNOWN.
+func (c *Client) ConflictingPRs(ctx context.Context, repoSlug, baseBranch string, resolveKey func(branch string) string) (map[string]ConflictingPR, error) {
+	if c.token == "" || resolveKey == nil {
 		return nil, nil
 	}
 	owner, name, ok := strings.Cut(repoSlug, "/")
 	if !ok {
 		return nil, fmt.Errorf("invalid github slug %q", repoSlug)
-	}
-	wanted := make(map[string]bool, len(trackedKeys))
-	for _, k := range trackedKeys {
-		wanted[strings.ToUpper(k)] = true
 	}
 
 	tries := c.MergeabilityTries
@@ -223,7 +202,7 @@ func (c *Client) ConflictingPRs(ctx context.Context, repoSlug, baseBranch string
 			}
 		}
 
-		states, err := c.fetchMergeStates(ctx, repoSlug, reqBody, wanted)
+		states, err := c.fetchMergeStates(ctx, repoSlug, reqBody, resolveKey)
 		if err != nil {
 			if latest != nil {
 				return filterConflicting(latest), nil
@@ -247,7 +226,7 @@ func (c *Client) ConflictingPRs(ctx context.Context, repoSlug, baseBranch string
 	return filterConflicting(latest), nil
 }
 
-func (c *Client) fetchMergeStates(ctx context.Context, repoSlug string, reqBody []byte, wanted map[string]bool) (map[string]ConflictingPR, error) {
+func (c *Client) fetchMergeStates(ctx context.Context, repoSlug string, reqBody []byte, resolveKey func(branch string) string) (map[string]ConflictingPR, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiURL+"/graphql", bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, err
@@ -277,7 +256,7 @@ func (c *Client) fetchMergeStates(ctx context.Context, repoSlug string, reqBody 
 		Data struct {
 			Repository *struct {
 				PullRequests struct {
-					Nodes []struct {
+					Nodes []*struct {
 						Number         int    `json:"number"`
 						HeadRefName    string `json:"headRefName"`
 						HeadRepository *struct {
@@ -293,8 +272,21 @@ func (c *Client) fetchMergeStates(ctx context.Context, repoSlug string, reqBody 
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("decode github graphql: %w", err)
 	}
-	if len(parsed.Errors) > 0 && (parsed.Data.Repository == nil || len(parsed.Data.Repository.PullRequests.Nodes) == 0) {
-		return nil, fmt.Errorf("github graphql error: %s", parsed.Errors[0].Message)
+	usableNodes := 0
+	if parsed.Data.Repository != nil {
+		for _, node := range parsed.Data.Repository.PullRequests.Nodes {
+			if node != nil {
+				usableNodes++
+			}
+		}
+	}
+	if len(parsed.Errors) > 0 {
+		if usableNodes == 0 {
+			return nil, fmt.Errorf("github graphql error: %s", parsed.Errors[0].Message)
+		}
+		if c.Logger != nil {
+			c.Logger.Warn("github graphql returned partial errors", "repo", repoSlug, "err", parsed.Errors[0].Message)
+		}
 	}
 	if parsed.Data.Repository == nil {
 		return nil, nil
@@ -302,17 +294,14 @@ func (c *Client) fetchMergeStates(ctx context.Context, repoSlug string, reqBody 
 
 	states := make(map[string]ConflictingPR)
 	for _, node := range parsed.Data.Repository.PullRequests.Nodes {
+		if node == nil {
+			continue
+		}
 		// Fail closed against fork PRs (including deleted forks where headRepository is null).
 		if node.HeadRepository == nil || !strings.EqualFold(node.HeadRepository.NameWithOwner, repoSlug) {
 			continue
 		}
-		key := ""
-		for _, cand := range ExtractIssueKeys(node.HeadRefName) {
-			if wanted[cand] {
-				key = cand
-				break
-			}
-		}
+		key := resolveKey(node.HeadRefName)
 		if key == "" {
 			continue
 		}

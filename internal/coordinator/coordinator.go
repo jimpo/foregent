@@ -303,9 +303,11 @@ func (c *Coordinator) ActiveIssueKeysForRepo(repoGitHub, mergePolicy string) []s
 	return keys
 }
 
-// ResolveIssueForRepo maps a PR head branch (and its regex-extracted key candidates)
-// to a tracked Issue key bound to repoGitHub. Exact branch match wins over regex matches.
-func (c *Coordinator) ResolveIssueForRepo(repoGitHub, branch string, candidates []string) string {
+// ResolveIssueForRepo maps a PR head branch (and its first extracted Issue key)
+// to a tracked Issue key bound to repoGitHub. Exact branchName match wins first;
+// otherwise only firstKey is considered so a branch like "jim/jim-100-follow-up-to-jim-42"
+// can never wake JIM-42 when JIM-100 is untracked.
+func (c *Coordinator) ResolveIssueForRepo(repoGitHub, branch, firstKey string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if branch != "" {
@@ -318,9 +320,9 @@ func (c *Coordinator) ResolveIssueForRepo(repoGitHub, branch string, candidates 
 			}
 		}
 	}
-	for _, cand := range candidates {
-		if is, ok := c.issues[cand]; ok && !is.cleanupPending && c.issueMatchesRepoLocked(is, repoGitHub) {
-			return cand
+	if firstKey != "" {
+		if is, ok := c.issues[firstKey]; ok && !is.cleanupPending && c.issueMatchesRepoLocked(is, repoGitHub) {
+			return firstKey
 		}
 	}
 	return ""

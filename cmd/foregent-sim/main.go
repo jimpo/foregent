@@ -263,6 +263,13 @@ worker_tags = ["sim"]
 			}
 			sub, key := fields[1], fields[2]
 			branch := "agent/" + strings.ToLower(key)
+			prNum := 1
+			if _, digits, ok := strings.Cut(key, "-"); ok {
+				var n int
+				if _, serr := fmt.Sscanf(digits, "%d", &n); serr == nil && n > 0 {
+					prNum = n
+				}
+			}
 			switch sub {
 			case "review":
 				msg := "Please address this review."
@@ -275,7 +282,7 @@ worker_tags = ["sim"]
 					"sender":     map[string]any{"login": "reviewer", "type": "User"},
 					"review":     map[string]any{"state": "changes_requested", "body": msg, "author_association": "OWNER"},
 					"pull_request": map[string]any{
-						"number": 1, "html_url": "https://github.com/sim/demo/pull/1",
+						"number": prNum, "html_url": fmt.Sprintf("https://github.com/sim/demo/pull/%d", prNum),
 						"head": map[string]any{"ref": branch, "repo": map[string]any{"full_name": "sim/demo"}},
 					},
 				})
@@ -291,13 +298,6 @@ worker_tags = ["sim"]
 					},
 				})
 			case "push-main":
-				prNum := 1
-				if _, digits, ok := strings.Cut(key, "-"); ok {
-					var n int
-					if _, serr := fmt.Sscanf(digits, "%d", &n); serr == nil && n > 0 {
-						prNum = n
-					}
-				}
 				s.AddPR("sim/demo", sim.SimPR{Number: prNum, HeadRef: branch, HeadRepo: "sim/demo", BaseRef: "main", Mergeable: "CONFLICTING", MergeStateStatus: "DIRTY"})
 				err = s.SendGitHubWebhook("push", map[string]any{
 					"ref":        "refs/heads/main",

@@ -208,6 +208,17 @@ func TestM3_E2E_GitHubIssueCommentLookupAndPushConflictRetry(t *testing.T) {
 		MergeStateStatus: "CLEAN",
 	})
 
+	// Add an untracked PR whose branch title mentions JIM-101 ("follow-up-to-jim-101")
+	// and is CONFLICTING — neither review nor push may wake JIM-101!
+	s.AddPR("jimpo/foregent", sim.SimPR{
+		Number:           12,
+		HeadRef:          "jim/jim-999-follow-up-to-jim-101",
+		HeadRepo:         "jimpo/foregent",
+		BaseRef:          "main",
+		Mergeable:        "CONFLICTING",
+		MergeStateStatus: "DIRTY",
+	})
+
 	// 0. Cross-Repo isolation: bot allowed ONLY on jimpo/public commenting on a PR
 	// in jimpo/public named after JIM-100 (bound to jimpo/foregent) MUST NOT wake JIM-100!
 	if err := s.SendGitHubWebhook("pull_request_review", map[string]any{
@@ -222,12 +233,29 @@ func TestM3_E2E_GitHubIssueCommentLookupAndPushConflictRetry(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// 0b. Same-repo untracked PR mentioning JIM-101 in branch title MUST NOT wake JIM-101!
+	if err := s.SendGitHubWebhook("pull_request_review", map[string]any{
+		"action":     "submitted",
+		"repository": map[string]any{"full_name": "jimpo/foregent"},
+		"sender":     map[string]any{"login": "jimpo", "type": "User"},
+		"review":     map[string]any{"state": "changes_requested", "body": "Delete this file.", "author_association": "OWNER"},
+		"pull_request": map[string]any{
+			"number": 12,
+			"head":   map[string]any{"ref": "jim/jim-999-follow-up-to-jim-101", "repo": map[string]any{"full_name": "jimpo/foregent"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(120 * time.Millisecond)
 	if len(rh.promptsFor("JIM-100")) != 1 {
 		t.Fatalf("cross-repo PR webhook woke JIM-100: %+v", rh.promptsFor("JIM-100"))
 	}
+	if len(rh.promptsFor("JIM-101")) != 1 {
+		t.Fatalf("untracked PR mentioning JIM-101 in branch title woke JIM-101: %+v", rh.promptsFor("JIM-101"))
+	}
 
-	// 1. Send issue_comment on PR #10 (requires lazy REST lookup to discover branch -> JIM-100).
+	// 1. Send issue_comment on PR #10 (exact branchName match dev-2/jim-100-conflict -> JIM-100,
+	// even though ExtractIssueKey would extract DEV-2!).
 	if err := s.SendGitHubWebhook("issue_comment", map[string]any{
 		"action":     "created",
 		"repository": map[string]any{"full_name": "jimpo/foregent"},

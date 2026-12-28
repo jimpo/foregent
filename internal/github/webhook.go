@@ -38,7 +38,7 @@ func VerifySignature(secret string, body []byte, signature string) bool {
 type WakeSink interface {
 	RecordGitHubWebhook()
 	ActiveIssueKeysForRepo(repoGitHub, mergePolicy string) []string
-	ResolveIssueForRepo(repoGitHub, branch string, candidates []string) string
+	ResolveIssueForRepo(repoGitHub, branch, firstKey string) string
 	EnqueueDebouncedWake(issueKey string, ev coordinator.WakeEvent) bool
 }
 
@@ -196,6 +196,9 @@ type ghPayload struct {
 }
 
 func (h *WebhookHandler) process(eventType string, body []byte) {
+	if h.sink == nil {
+		return
+	}
 	var p ghPayload
 	if err := json.Unmarshal(body, &p); err != nil {
 		return
@@ -285,17 +288,7 @@ func isSameRepoHead(repo config.RepoConfig, headRepo *ghRepoRef) bool {
 }
 
 func (h *WebhookHandler) resolveKey(repo config.RepoConfig, branch string) string {
-	candidates := ExtractIssueKeys(branch)
-	if h.sink != nil {
-		if k := h.sink.ResolveIssueForRepo(repo.GitHub, branch, candidates); k != "" {
-			return k
-		}
-		return ""
-	}
-	if len(candidates) > 0 {
-		return candidates[0]
-	}
-	return ""
+	return h.sink.ResolveIssueForRepo(repo.GitHub, branch, ExtractIssueKey(branch))
 }
 
 func (h *WebhookHandler) handlePRReview(repo config.RepoConfig, p *ghPayload, senderLogin, senderType string) {
@@ -622,11 +615,21 @@ func (h *WebhookHandler) handlePush(repo config.RepoConfig, p *ghPayload) {
 	if len(trackedKeys) == 0 {
 		return
 	}
+	trackedSet := make(map[string]bool, len(trackedKeys))
+	for _, k := range trackedKeys {
+		trackedSet[k] = true
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	conflicting, err := h.client.ConflictingPRs(ctx, repo.GitHub, repo.DefaultBranch, trackedKeys)
+	conflicting, err := h.client.ConflictingPRs(ctx, repo.GitHub, repo.DefaultBranch, func(branch string) string {
+		k := h.resolveKey(repo, branch)
+		if trackedSet[k] {
+			return k
+		}
+		return ""
+	})
 	if err != nil {
 		h.logger.Warn("github mergeability check failed after push to default branch", "repo", repo.GitHub, "err", err)
 		return

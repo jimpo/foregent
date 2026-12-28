@@ -21,8 +21,8 @@ func TestGitHubContract_MergeabilityGraphQL(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	// Query with a dummy tracked key just to verify GraphQL query shape & auth succeed cleanly.
-	_, err := c.ConflictingPRs(ctx, repo, "main", []string{"ZZZ-999999"})
+	// Query with a no-op resolver just to verify GraphQL query shape & auth succeed cleanly.
+	_, err := c.ConflictingPRs(ctx, repo, "main", func(string) string { return "" })
 	if err != nil {
 		t.Fatalf("ConflictingPRs live query failed: %v", err)
 	}

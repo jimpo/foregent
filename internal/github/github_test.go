@@ -45,23 +45,18 @@ func (s *recordingSink) ActiveIssueKeysForRepo(repoGitHub, _ string) []string {
 	return append([]string(nil), s.tracked[repoGitHub]...)
 }
 
-func (s *recordingSink) ResolveIssueForRepo(repoGitHub, branch string, candidates []string) string {
+func (s *recordingSink) ResolveIssueForRepo(repoGitHub, branch, firstKey string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if tracked := s.tracked[repoGitHub]; len(tracked) > 0 {
-		for _, c := range candidates {
-			for _, tk := range tracked {
-				if tk == c {
-					return c
-				}
+		for _, tk := range tracked {
+			if tk == firstKey {
+				return firstKey
 			}
 		}
 		return ""
 	}
-	if len(candidates) > 0 {
-		return candidates[0]
-	}
-	return ""
+	return firstKey
 }
 
 func (s *recordingSink) EnqueueDebouncedWake(issueKey string, ev coordinator.WakeEvent) bool {
@@ -394,12 +389,12 @@ func TestClientForkNullErrorsAndLiveWorkflowSHA(t *testing.T) {
 				"head":   map[string]any{"ref": "dev-2/jim-52-fix", "sha": "sha-newer", "repo": map[string]any{"full_name": "jimpo/foregent"}},
 			})
 		case "/graphql":
-			// GraphQL partial/permission error with non-null repository and empty nodes
+			// GraphQL partial/permission error with non-null repository and [null, null] nodes
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"errors": []map[string]any{{"message": "Resource not accessible by personal access token"}},
 				"data": map[string]any{
 					"repository": map[string]any{
-						"pullRequests": map[string]any{"nodes": []any{}},
+						"pullRequests": map[string]any{"nodes": []any{nil, nil}},
 					},
 				},
 			})
@@ -448,12 +443,14 @@ func TestClientForkNullErrorsAndLiveWorkflowSHA(t *testing.T) {
 		t.Fatalf("expected 0 wakes for fork/null/live-stale PRs, got %+v", sink.wakes)
 	}
 
-	// 3. ConflictingPRs must fail loudly on GraphQL errors even when repository is non-null.
-	if _, err := client.ConflictingPRs(context.Background(), "jimpo/foregent", "main", []string{"JIM-52"}); err == nil {
-		t.Fatal("expected GraphQL error when errors[] present and no nodes returned")
+	// 3. ConflictingPRs must fail loudly on GraphQL errors even when repository is non-null with [null, null] nodes.
+	if _, err := client.ConflictingPRs(context.Background(), "jimpo/foregent", "main", func(branch string) string {
+		return ExtractIssueKey(branch)
+	}); err == nil {
+		t.Fatal("expected GraphQL error when errors[] present and all nodes are null")
 	}
 
-	// 4. ConflictingPRs must fail closed on fork & null headRepository, and match multi-key branches.
+	// 4. ConflictingPRs must fail closed on fork & null headRepository, and use caller's resolver.
 	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": map[string]any{
@@ -463,6 +460,7 @@ func TestClientForkNullErrorsAndLiveWorkflowSHA(t *testing.T) {
 							{"number": 1, "headRefName": "jim/jim-50", "headRepository": map[string]any{"nameWithOwner": "evil/foregent"}, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"},
 							{"number": 2, "headRefName": "jim/jim-51", "headRepository": nil, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"},
 							{"number": 3, "headRefName": "dev-2/jim-52-fix", "headRepository": map[string]any{"nameWithOwner": "jimpo/foregent"}, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"},
+							{"number": 4, "headRefName": "jim/jim-999-follow-up-to-jim-52", "headRepository": map[string]any{"nameWithOwner": "jimpo/foregent"}, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"},
 						},
 					},
 				},
@@ -472,11 +470,29 @@ func TestClientForkNullErrorsAndLiveWorkflowSHA(t *testing.T) {
 	defer srv2.Close()
 
 	c2 := NewClient(srv2.URL, "gh-tok", srv2.Client())
-	conflicts, err := c2.ConflictingPRs(context.Background(), "jimpo/foregent", "main", []string{"JIM-50", "JIM-51", "JIM-52"})
+	conflicts, err := c2.ConflictingPRs(context.Background(), "jimpo/foregent", "main", func(branch string) string {
+		// Exact branch match resolves dev-2/jim-52-fix -> JIM-52; otherwise first key only (so JIM-999 does NOT resolve to JIM-52).
+		if branch == "dev-2/jim-52-fix" {
+			return "JIM-52"
+		}
+		if k := ExtractIssueKey(branch); k == "JIM-50" || k == "JIM-51" || k == "JIM-52" {
+			return k
+		}
+		return ""
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(conflicts) != 1 || conflicts["JIM-52"].Number != 3 {
 		t.Fatalf("expected only JIM-52 (PR #3) conflicting, got %+v", conflicts)
+	}
+
+	// 5. Payload over 25 MiB must return 413 Request Entity Too Large (not 401).
+	oversized := bytes.NewReader(make([]byte, maxGitHubWebhookBytes+1))
+	req413 := httptest.NewRequest(http.MethodPost, "/webhooks/github", oversized)
+	rec413 := httptest.NewRecorder()
+	h.ServeHTTP(rec413, req413)
+	if rec413.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized webhook HTTP = %d, want 413", rec413.Code)
 	}
 }

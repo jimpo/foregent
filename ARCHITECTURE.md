@@ -273,7 +273,7 @@ Loaded once at Coordinator startup (reload via K8s rollout / restart):
 
 ```toml
 default_harness = "agy"
-github_bot_username = "my-agent-bot"
+github_bot_username = "my-agent-bot" # required when GITHUB_WEBHOOK_SECRET is set
 allowed_github_bots = []
 debounce_seconds = 5
 

@@ -98,6 +98,7 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 			logger.Warn("GITHUB_TOKEN is unset; issue_comment lookups, stale CI head_sha checks, and push-to-default conflict wakes are disabled")
 		}
 		ghClient := github.NewClient(os.Getenv("GITHUB_API_URL"), ghToken, nil)
+		ghClient.Logger = logger
 		coord.SetGitHubHandler(github.NewWebhookHandler(cfg, ghSecret, ghClient, coord, logger))
 	}
 
