@@ -424,6 +424,7 @@ func (c *Coordinator) handleStatus(w http.ResponseWriter, r *http.Request) {
 		IssueKey        string `json:"issue_key"`
 		Repo            string `json:"repo,omitempty"`
 		Harness         string `json:"harness,omitempty"`
+		Model           string `json:"model,omitempty"`
 		WorkerID        string `json:"worker_id,omitempty"`
 		ActiveTurnID    string `json:"active_turn_id,omitempty"`
 		Delegated       bool   `json:"delegated"`
@@ -453,6 +454,7 @@ func (c *Coordinator) handleStatus(w http.ResponseWriter, r *http.Request) {
 				IssueKey:        ss.issueKey,
 				Repo:            is.repoName,
 				Harness:         ss.harness,
+				Model:           ss.model,
 				WorkerID:        is.ownerWorkerID,
 				ActiveTurnID:    activeTurn,
 				Delegated:       ss.delegated,

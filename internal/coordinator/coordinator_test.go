@@ -942,3 +942,101 @@ repo = "otherorg/dotfiles"
 		t.Fatal("timed out waiting for retry StartTurnFrame after failed auth dispatch (Issue lock not released?)")
 	}
 }
+
+func TestStatusIncludesSessionModel(t *testing.T) {
+	cfg, err := config.Parse([]byte(singleRepoTOML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := coordinator.New(coordinator.Options{
+		Config:       cfg,
+		WorkerTokens: []string{"wk-tok"},
+	})
+	srv := httptest.NewServer(coord.Handler())
+	t.Cleanup(func() {
+		coord.Close()
+		srv.Close()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/worker"
+	ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: map[string][]string{"Authorization": {"Bearer wk-tok"}},
+	})
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer ws.CloseNow()
+
+	regBytes, err := protocol.MarshalFrame(protocol.RegisterFrame{
+		Type:              protocol.TypeRegister,
+		WorkerID:          "devbox-1",
+		Tags:              []string{"devbox"},
+		MaxConcurrentRuns: 3,
+		Harnesses:         []string{"agy", "claude"},
+		Sessions: []protocol.SessionInfo{
+			{
+				LinearSessionID: "sess-1",
+				IssueKey:        "JIM-42",
+				Repo:            "demo",
+				Harness:         "agy",
+				Model:           "gemini-4-neon-high",
+				Delegated:       true,
+				ActiveTurnID:    "turn-1",
+				CreatedAt:       time.Now().UTC(),
+			},
+			{
+				LinearSessionID: "sess-2",
+				IssueKey:        "JIM-39",
+				Repo:            "demo",
+				Harness:         "claude",
+				Delegated:       false,
+				CreatedAt:       time.Now().UTC(),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.Write(ctx, websocket.MessageText, regBytes); err != nil {
+		t.Fatalf("ws.Write register: %v", err)
+	}
+
+	var payload struct {
+		Sessions []map[string]any `json:"sessions"`
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := srv.Client().Get(srv.URL + "/api/status")
+		if err != nil {
+			t.Fatalf("GET /api/status: %v", err)
+		}
+		err = json.NewDecoder(resp.Body).Decode(&payload)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("decode /api/status: %v", err)
+		}
+		if len(payload.Sessions) == 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(payload.Sessions) != 2 {
+		t.Fatalf("got %d sessions, want 2", len(payload.Sessions))
+	}
+
+	byID := make(map[string]map[string]any, len(payload.Sessions))
+	for _, s := range payload.Sessions {
+		id, _ := s["linear_session_id"].(string)
+		byID[id] = s
+	}
+
+	if got := byID["sess-1"]["model"]; got != "gemini-4-neon-high" {
+		t.Fatalf("sess-1 model = %v, want %q", got, "gemini-4-neon-high")
+	}
+	if _, exists := byID["sess-2"]["model"]; exists {
+		t.Fatalf("sess-2 model should be omitted when empty, got %v", byID["sess-2"]["model"])
+	}
+}

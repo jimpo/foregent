@@ -44,6 +44,21 @@ export FOREGENT_WORKER_TOKEN=...   # scrubbed from env before spawning Harnesses
   --tags devbox
 ```
 
+### Status
+
+Inspect connected Workers and active/idle Sessions from a Coordinator's `GET /api/status` endpoint:
+
+```bash
+export FOREGENT_COORDINATOR_URL=https://foregent.example.com # or wss://.../ws/worker
+export FOREGENT_ADMIN_TOKEN=...                              # optional; matches Coordinator's STATUS_TOKEN
+
+./bin/foregent status                 # connected Workers and Sessions
+./bin/foregent status -v              # include Coordinator queue & webhook timestamps
+./bin/foregent status --json          # raw /api/status JSON payload
+```
+
+`--coordinator` and `--token` flags override `FOREGENT_COORDINATOR_URL` and `FOREGENT_ADMIN_TOKEN`.
+
 ## Local Test-Drive (`foregent-sim`)
 
 Drive the unmodified Coordinator + Worker locally against an in-process wire-level Linear/GitHub simulator (`internal/sim`) with zero external API calls:
