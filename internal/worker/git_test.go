@@ -151,3 +151,336 @@ func TestSessionStoreStaleActiveTurnConversion(t *testing.T) {
 		t.Fatalf("expected acked turn_done removed from disk, got %+v err=%v", unackedAfter, err)
 	}
 }
+
+func initBareRepoWithSeed(t *testing.T, dir string) (bare, seed string) {
+	t.Helper()
+	bare = initBareRepo(t, dir)
+	return bare, filepath.Join(dir, "seed")
+}
+
+func writeFakePrek(t *testing.T, dir, body string) string {
+	t.Helper()
+	path := filepath.Join(dir, "fake-prek")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nset -eu\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestGitManagerPrekHooksInstalledWhenAddedToMain(t *testing.T) {
+	tmp := t.TempDir()
+	bare, seed := initBareRepoWithSeed(t, tmp)
+	workRoot := filepath.Join(tmp, "workroot")
+	invocations := filepath.Join(tmp, "prek-invocations.log")
+
+	fakePrek := writeFakePrek(t, tmp, `
+printf "%s|%s\n" "$PWD" "$*" >> "`+invocations+`"
+mkdir -p .git/hooks
+printf "#!/bin/sh\nexit 0\n" > .git/hooks/pre-commit
+chmod +x .git/hooks/pre-commit
+`)
+
+	gm := NewGitManager(workRoot)
+	gm.RepoURLFunc = func(slug string) string { return bare }
+	gm.PrekBin = fakePrek
+
+	spec := protocol.RepoSpec{
+		Name:          "demo",
+		GitHub:        "jimpo/demo",
+		DefaultBranch: "main",
+		MergePolicy:   "pr",
+	}
+
+	// 1. Initial clone has no prek config: prek must not run.
+	if _, _, err := gm.EnsureWorktree(context.Background(), spec, "JIM-1", "jim-1", "main", false, "", ""); err != nil {
+		t.Fatalf("EnsureWorktree JIM-1: %v", err)
+	}
+	if _, err := os.Stat(invocations); !os.IsNotExist(err) {
+		t.Fatalf("expected prek not to run without config, stat err=%v", err)
+	}
+
+	// 2. Push prek.toml to main on origin.
+	if err := os.WriteFile(filepath.Join(seed, "prek.toml"), []byte("[[repos]]\nrepo = \"builtin\"\nhooks = [{ id = \"trailing-whitespace\" }]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, seed, "git", "add", "prek.toml")
+	runCmd(t, seed, "git", "commit", "-m", "add prek.toml")
+	runCmd(t, seed, "git", "push", "origin", "main")
+
+	// 3. Next EnsureWorktree syncs main and installs prek hooks once.
+	if _, _, err := gm.EnsureWorktree(context.Background(), spec, "JIM-2", "jim-2", "main", false, "", ""); err != nil {
+		t.Fatalf("EnsureWorktree JIM-2: %v", err)
+	}
+	raw, err := os.ReadFile(invocations)
+	if err != nil {
+		t.Fatalf("expected prek to run after prek.toml added to main: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	wantLine := gm.MainRepoDir("jimpo/demo") + "|install --allow-missing-config"
+	if len(lines) != 1 || lines[0] != wantLine {
+		t.Fatalf("prek invocations = %q, want [%q]", lines, wantLine)
+	}
+
+	// 4. Subsequent EnsureWorktree sees installed hook and does not re-run prek.
+	if _, _, err := gm.EnsureWorktree(context.Background(), spec, "JIM-3", "jim-3", "main", false, "", ""); err != nil {
+		t.Fatalf("EnsureWorktree JIM-3: %v", err)
+	}
+	raw2, err := os.ReadFile(invocations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(raw2)) != wantLine {
+		t.Fatalf("expected prek not to re-run once hooks exist, got %q", string(raw2))
+	}
+}
+
+func TestGitManagerPrekConfigFileVariantsAndConfigHooks(t *testing.T) {
+	for _, cfgFile := range []string{"prek.toml", ".pre-commit-config.yaml", ".pre-commit-config.yml"} {
+		t.Run(cfgFile, func(t *testing.T) {
+			tmp := t.TempDir()
+			bare, seed := initBareRepoWithSeed(t, tmp)
+			if err := os.WriteFile(filepath.Join(seed, cfgFile), []byte("# config\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runCmd(t, seed, "git", "add", cfgFile)
+			runCmd(t, seed, "git", "commit", "-m", "add "+cfgFile)
+			runCmd(t, seed, "git", "push", "origin", "main")
+
+			invocations := filepath.Join(tmp, "prek.log")
+			// Simulate Git 2.54+ config-based hook registration (no .git/hooks/ files).
+			fakePrek := writeFakePrek(t, tmp, `
+echo "$*" >> "`+invocations+`"
+git config --local --add prek.managedhook pre-commit
+git config --local hook.prek-managed-pre-commit.event pre-commit
+git config --local hook.prek-managed-pre-commit.command true
+`)
+
+			gm := NewGitManager(filepath.Join(tmp, "workroot"))
+			gm.RepoURLFunc = func(slug string) string { return bare }
+			gm.PrekBin = fakePrek
+
+			spec := protocol.RepoSpec{Name: "demo", GitHub: "jimpo/demo", DefaultBranch: "main", MergePolicy: "pr"}
+			if _, _, err := gm.EnsureWorktree(context.Background(), spec, "JIM-1", "jim-1", "main", false, "", ""); err != nil {
+				t.Fatalf("EnsureWorktree JIM-1: %v", err)
+			}
+			if _, _, err := gm.EnsureWorktree(context.Background(), spec, "JIM-2", "jim-2", "main", false, "", ""); err != nil {
+				t.Fatalf("EnsureWorktree JIM-2: %v", err)
+			}
+			raw, err := os.ReadFile(invocations)
+			if err != nil {
+				t.Fatalf("expected prek to run for %s: %v", cfgFile, err)
+			}
+			if got := strings.TrimSpace(string(raw)); got != "install --allow-missing-config" {
+				t.Fatalf("expected single 'install --allow-missing-config' invocation for %s, got %q", cfgFile, got)
+			}
+		})
+	}
+}
+
+func TestGitManagerPrekSkipsWhenUnavailableOrHooksAlreadyPresent(t *testing.T) {
+	setupRepoWithPrekToml := func(t *testing.T) (tmp, bare string) {
+		t.Helper()
+		tmp = t.TempDir()
+		var seed string
+		bare, seed = initBareRepoWithSeed(t, tmp)
+		if err := os.WriteFile(filepath.Join(seed, "prek.toml"), []byte("[[repos]]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runCmd(t, seed, "git", "add", "prek.toml")
+		runCmd(t, seed, "git", "commit", "-m", "add prek.toml")
+		runCmd(t, seed, "git", "push", "origin", "main")
+		return tmp, bare
+	}
+
+	spec := protocol.RepoSpec{Name: "demo", GitHub: "jimpo/demo", DefaultBranch: "main", MergePolicy: "pr"}
+
+	t.Run("missing_prek_binary", func(t *testing.T) {
+		tmp, bare := setupRepoWithPrekToml(t)
+		gm := NewGitManager(filepath.Join(tmp, "workroot"))
+		gm.RepoURLFunc = func(slug string) string { return bare }
+		gm.PrekBin = "prek-definitely-missing-binary-for-test"
+
+		if _, _, err := gm.EnsureWorktree(context.Background(), spec, "JIM-1", "jim-1", "main", false, "", ""); err != nil {
+			t.Fatalf("EnsureWorktree should succeed when prek is unavailable: %v", err)
+		}
+	})
+
+	t.Run("existing_legacy_hook", func(t *testing.T) {
+		tmp, bare := setupRepoWithPrekToml(t)
+		workRoot := filepath.Join(tmp, "workroot")
+		gm := NewGitManager(workRoot)
+		gm.RepoURLFunc = func(slug string) string { return bare }
+		// Pre-clone mainDir and plant an executable custom hook before EnsureWorktree.
+		mainDir := gm.MainRepoDir(spec.GitHub)
+		if err := os.MkdirAll(filepath.Dir(mainDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runCmd(t, filepath.Dir(mainDir), "git", "clone", bare, mainDir)
+		hookPath := filepath.Join(mainDir, ".git", "hooks", "pre-push")
+		if err := os.WriteFile(hookPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		marker := filepath.Join(tmp, "ran")
+		gm.PrekBin = writeFakePrek(t, tmp, `touch "`+marker+`"`)
+		if _, _, err := gm.EnsureWorktree(context.Background(), spec, "JIM-1", "jim-1", "main", false, "", ""); err != nil {
+			t.Fatalf("EnsureWorktree: %v", err)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatal("expected prek not to run when .git/hooks/pre-push already exists")
+		}
+	})
+
+	t.Run("existing_core_hooks_path", func(t *testing.T) {
+		tmp, bare := setupRepoWithPrekToml(t)
+		workRoot := filepath.Join(tmp, "workroot")
+		gm := NewGitManager(workRoot)
+		gm.RepoURLFunc = func(slug string) string { return bare }
+		mainDir := gm.MainRepoDir(spec.GitHub)
+		if err := os.MkdirAll(filepath.Dir(mainDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runCmd(t, filepath.Dir(mainDir), "git", "clone", bare, mainDir)
+		runCmd(t, mainDir, "git", "config", "--local", "core.hooksPath", ".githooks")
+
+		marker := filepath.Join(tmp, "ran")
+		gm.PrekBin = writeFakePrek(t, tmp, `touch "`+marker+`"`)
+		if _, _, err := gm.EnsureWorktree(context.Background(), spec, "JIM-1", "jim-1", "main", false, "", ""); err != nil {
+			t.Fatalf("EnsureWorktree: %v", err)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatal("expected prek not to run when core.hooksPath is configured")
+		}
+	})
+
+	t.Run("existing_git_config_hook", func(t *testing.T) {
+		tmp, bare := setupRepoWithPrekToml(t)
+		workRoot := filepath.Join(tmp, "workroot")
+		gm := NewGitManager(workRoot)
+		gm.RepoURLFunc = func(slug string) string { return bare }
+		mainDir := gm.MainRepoDir(spec.GitHub)
+		if err := os.MkdirAll(filepath.Dir(mainDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runCmd(t, filepath.Dir(mainDir), "git", "clone", bare, mainDir)
+		runCmd(t, mainDir, "git", "config", "--local", "hook.custom.event", "pre-commit")
+		runCmd(t, mainDir, "git", "config", "--local", "hook.custom.command", "true")
+
+		marker := filepath.Join(tmp, "ran")
+		gm.PrekBin = writeFakePrek(t, tmp, `touch "`+marker+`"`)
+		if _, _, err := gm.EnsureWorktree(context.Background(), spec, "JIM-1", "jim-1", "main", false, "", ""); err != nil {
+			t.Fatalf("EnsureWorktree: %v", err)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatal("expected prek not to run when hook.<name>.event is configured")
+		}
+	})
+
+	t.Run("prek_install_failure_non_fatal", func(t *testing.T) {
+		tmp, bare := setupRepoWithPrekToml(t)
+		gm := NewGitManager(filepath.Join(tmp, "workroot"))
+		gm.RepoURLFunc = func(slug string) string { return bare }
+		gm.PrekBin = writeFakePrek(t, tmp, `echo "bad config" >&2; exit 1`)
+
+		if _, _, err := gm.EnsureWorktree(context.Background(), spec, "JIM-1", "jim-1", "main", false, "", ""); err != nil {
+			t.Fatalf("EnsureWorktree should not fail when prek install fails: %v", err)
+		}
+	})
+
+	t.Run("failing_post_checkout_hook_does_not_block_worktree_add", func(t *testing.T) {
+		tmp, bare := setupRepoWithPrekToml(t)
+		gm := NewGitManager(filepath.Join(tmp, "workroot"))
+		gm.RepoURLFunc = func(slug string) string { return bare }
+		mainDir := gm.MainRepoDir(spec.GitHub)
+		if err := os.MkdirAll(filepath.Dir(mainDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runCmd(t, filepath.Dir(mainDir), "git", "clone", bare, mainDir)
+		// Configure both a legacy hook file and a Git 2.54+ config post-checkout hook that always fails.
+		hookPath := filepath.Join(mainDir, ".git", "hooks", "post-checkout")
+		if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho boom >&2\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runCmd(t, mainDir, "git", "config", "--local", "hook.fail-post-checkout.event", "post-checkout")
+		runCmd(t, mainDir, "git", "config", "--local", "hook.fail-post-checkout.command", "exit 1")
+
+		wt, _, err := gm.EnsureWorktree(context.Background(), spec, "JIM-1", "jim-1", "main", false, "", "")
+		if err != nil {
+			t.Fatalf("EnsureWorktree should not fail on post-checkout hook: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(wt, "README.md")); err != nil {
+			t.Fatalf("expected populated worktree checkout: %v", err)
+		}
+	})
+}
+
+func TestGitManagerPrekRealBinary(t *testing.T) {
+	if _, err := exec.LookPath("prek"); err != nil {
+		t.Skip("prek not installed on PATH")
+	}
+
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(homeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("PREK_HOME", filepath.Join(tmp, "prek-home"))
+
+	bare, seed := initBareRepoWithSeed(t, tmp)
+	gm := NewGitManager(filepath.Join(tmp, "workroot"))
+	gm.RepoURLFunc = func(slug string) string { return bare }
+	spec := protocol.RepoSpec{Name: "demo", GitHub: "jimpo/demo", DefaultBranch: "main", MergePolicy: "pr"}
+
+	// Create an older Worktree BEFORE prek.toml is added to main.
+	wtOld, _, err := gm.EnsureWorktree(context.Background(), spec, "JIM-0", "jim-0", "main", false, "", "")
+	if err != nil {
+		t.Fatalf("EnsureWorktree JIM-0: %v", err)
+	}
+
+	// Now add prek.toml to main on origin.
+	prekCfg := "[[repos]]\nrepo = \"builtin\"\nhooks = [{ id = \"trailing-whitespace\" }]\n"
+	if err := os.WriteFile(filepath.Join(seed, "prek.toml"), []byte(prekCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, seed, "git", "add", "prek.toml")
+	runCmd(t, seed, "git", "commit", "-m", "add prek.toml")
+	runCmd(t, seed, "git", "push", "origin", "main")
+
+	wt, _, err := gm.EnsureWorktree(context.Background(), spec, "JIM-1", "jim-1", "main", false, "", "")
+	if err != nil {
+		t.Fatalf("EnsureWorktree JIM-1: %v", err)
+	}
+
+	installed, err := gm.hasInstalledHooksLocked(context.Background(), gm.MainRepoDir(spec.GitHub))
+	if err != nil || !installed {
+		t.Fatalf("expected prek hooks installed in main repo, installed=%v err=%v", installed, err)
+	}
+
+	// Verify the installed hook actually executes on commit inside the new Worktree.
+	runCmd(t, wt, "git", "config", "user.email", "test@foregent.dev")
+	runCmd(t, wt, "git", "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(wt, "dirty.txt"), []byte("trailing   \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, wt, "git", "add", "dirty.txt")
+	cmd := exec.Command("git", "commit", "-m", "should trigger prek")
+	cmd.Dir = wt
+	out, commitErr := cmd.CombinedOutput()
+	if commitErr == nil {
+		t.Fatalf("expected prek trailing-whitespace hook to reject commit, output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "trailing-whitespace") {
+		t.Fatalf("expected trailing-whitespace hook output, got:\n%s", out)
+	}
+
+	// Verify commits still succeed in older Worktrees whose branch predates prek.toml
+	// (requires --allow-missing-config).
+	runCmd(t, wtOld, "git", "config", "user.email", "test@foregent.dev")
+	runCmd(t, wtOld, "git", "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(wtOld, "note.txt"), []byte("clean\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, wtOld, "git", "add", "note.txt")
+	runCmd(t, wtOld, "git", "commit", "-m", "commit without prek config")
+}

@@ -129,6 +129,7 @@ func New(opts Options) (*Worker, error) {
 	gm := opts.Git
 	if gm == nil {
 		gm = NewGitManager(opts.WorkRoot)
+		gm.Logger = opts.Logger
 	}
 	store, unackedDone, err := LoadSessionStore(filepath.Join(opts.WorkRoot, "sessions.json"))
 	if err != nil {

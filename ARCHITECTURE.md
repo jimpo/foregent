@@ -182,7 +182,7 @@ Workers decompose large or multi-Repo work using `linearis` directly—no Forege
 
 Managed entirely by the Worker under `<work_root>` (protected by a per-Repo-clone mutex around `git fetch`, `git worktree`, and `.dotfiles` updates, and cancellable on `stop_turn`):
 
-1. **Main Repo cache (`<work_root>/repos/<owner>/<repo>`):** Clone on first use (using the per-Turn GitHub App installation token injected via `GIT_CONFIG_*`), then `git fetch origin --prune` and `git worktree prune` before Worktree creation.
+1. **Main Repo cache (`<work_root>/repos/<owner>/<repo>`):** Clone on first use (using the per-Turn GitHub App installation token injected via `GIT_CONFIG_*`), then `git fetch origin --prune`, `git worktree prune`, and sync the main checkout to `origin/<default_branch>` before Worktree creation. If `prek.toml`, `.pre-commit-config.yaml`, or `.pre-commit-config.yml` is present at the repo root, `prek` is available on `PATH`, and no Git hooks are already installed in the repo, the Worker runs `prek install --allow-missing-config` in the main clone (sharing hooks across all Worktrees while allowing commits on older branches that predate the config).
 2. **Worktree creation (`<work_root>/worktrees/<owner>/<repo>/<ISSUE-KEY>`):**
    - Reuse the existing Worktree if already present on disk *and* its setup previously succeeded.
    - Otherwise, if the local branch `<branchName>` already exists (e.g., preserved across cleanup), check it out into the Worktree and attempt a fast-forward to `origin/<branchName>`.
