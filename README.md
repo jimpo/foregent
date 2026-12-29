@@ -81,6 +81,14 @@ go test -race -count=1 ./...
 go test -tags=contract -v ./internal/harness ./internal/linear ./internal/github
 ```
 
+### Pre-commit Hooks
+
+Install the repo's [prek](https://prek.j178.dev/) hooks ([prek.toml](prek.toml)) to run `gofmt` and `go vet` on commit:
+
+```bash
+prek install
+```
+
 ## Deployment
 
 - **Container image:** [deploy/Dockerfile](deploy/Dockerfile) builds a minimal distroless static image for the **Coordinator** (`cmd/foregent` only, non-root UID `65532`, `linux/amd64` + `linux/arm64`). [.github/workflows/ci.yml](.github/workflows/ci.yml) runs `gofmt`, `go vet`, and `go test -race` on pull requests (and as a reusable workflow), while [.github/workflows/release.yml](.github/workflows/release.yml) calls `ci.yml` on pushes to `main` before building and pushing `ghcr.io/<owner>/<repo>:sha-<commit>` and `:latest`. To build locally from the repository root:
