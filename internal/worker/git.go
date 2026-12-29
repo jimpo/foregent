@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,16 +22,26 @@ import (
 const (
 	defaultSetupTimeout    = 5 * time.Minute
 	defaultTeardownTimeout = 2 * time.Minute
+	defaultPrekTimeout     = 30 * time.Second
 )
+
+var prekConfigFiles = []string{
+	"prek.toml",
+	".pre-commit-config.yaml",
+	".pre-commit-config.yml",
+}
 
 // GitManager manages main Repo caches, per-Issue git Worktrees, Dotfiles Overlays,
 // and lifecycle hooks under WorkRoot with cancellable per-Repo-clone locking.
 type GitManager struct {
 	WorkRoot        string
 	DotlinkBin      string
+	PrekBin         string
 	RepoURLFunc     func(slug string) string
 	SetupTimeout    time.Duration
 	TeardownTimeout time.Duration
+	PrekTimeout     time.Duration
+	Logger          *slog.Logger
 
 	mu       sync.Mutex
 	repoLock map[string]chan struct{}
@@ -40,10 +52,19 @@ func NewGitManager(workRoot string) *GitManager {
 	return &GitManager{
 		WorkRoot:        workRoot,
 		DotlinkBin:      "dotlink",
+		PrekBin:         "prek",
 		SetupTimeout:    defaultSetupTimeout,
 		TeardownTimeout: defaultTeardownTimeout,
+		PrekTimeout:     defaultPrekTimeout,
 		repoLock:        make(map[string]chan struct{}),
 	}
+}
+
+func (g *GitManager) log() *slog.Logger {
+	if g.Logger != nil {
+		return g.Logger
+	}
+	return slog.Default()
 }
 
 func (g *GitManager) acquireRepoLock(ctx context.Context, key string) (func(), error) {
@@ -148,6 +169,15 @@ func (g *GitManager) EnsureWorktree(
 		return "", false, fmt.Errorf("git fetch origin: %w", err)
 	}
 	_, _ = g.runGit(ctx, mainDir, "", "worktree", "prune")
+
+	if err := g.syncMainBranchLocked(ctx, mainDir, spec.DefaultBranch); err != nil {
+		unlock()
+		return "", false, err
+	}
+	if err := g.ensurePrekHooksLocked(ctx, mainDir); err != nil {
+		unlock()
+		return "", false, err
+	}
 
 	// Re-check under lock in case setupPreviouslyOK is true or a partial directory remains.
 	if info, statErr := os.Stat(wtDir); statErr == nil && info.IsDir() {
@@ -266,24 +296,174 @@ func (g *GitManager) ensureCloneLocked(ctx context.Context, slug, mainDir, token
 	return nil
 }
 
+func (g *GitManager) syncMainBranchLocked(ctx context.Context, mainDir, defaultBranch string) error {
+	var targetRef string
+	switch {
+	case defaultBranch != "" && g.refExists(ctx, mainDir, "refs/remotes/origin/"+defaultBranch):
+		targetRef = "origin/" + defaultBranch
+	case g.refExists(ctx, mainDir, "refs/remotes/origin/HEAD"):
+		targetRef = "origin/HEAD"
+	case g.refExists(ctx, mainDir, "refs/remotes/origin/main"):
+		targetRef = "origin/main"
+	case g.refExists(ctx, mainDir, "refs/remotes/origin/master"):
+		targetRef = "origin/master"
+	default:
+		return nil
+	}
+
+	targetSHA, err := g.runGit(ctx, mainDir, "", "rev-parse", targetRef)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return nil
+	}
+	headSHA, headErr := g.runGit(ctx, mainDir, "", "rev-parse", "HEAD")
+	if headErr == nil && strings.TrimSpace(headSHA) == strings.TrimSpace(targetSHA) {
+		return nil
+	}
+
+	// Keep the main Repo checkout synced to targetRef so newly added files (e.g., prek.toml)
+	// are visible without firing checkout hooks.
+	if _, err := g.runGit(ctx, mainDir, "", "reset", "--hard", targetRef); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		g.log().Warn("failed to reset main repo checkout", "dir", mainDir, "ref", targetRef, "err", err)
+	}
+	return nil
+}
+
+func hasPrekConfig(dir string) bool {
+	for _, name := range prekConfigFiles {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *GitManager) hasInstalledHooksLocked(ctx context.Context, mainDir string) (bool, error) {
+	// Check traditional .git/hooks/ executables (Git < 2.54, pre-commit, custom hooks).
+	hooksDir := filepath.Join(mainDir, ".git", "hooks")
+	entries, err := os.ReadDir(hooksDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || strings.HasSuffix(name, ".sample") {
+			continue
+		}
+		info, statErr := os.Stat(filepath.Join(hooksDir, name))
+		if statErr == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return true, nil
+		}
+	}
+
+	// Check repo-local Git config hooks (Git 2.54+ hook.<name>.event, prek.managedhook,
+	// or a repo-local core.hooksPath override).
+	cmd := exec.CommandContext(ctx, "git", "config", "--local", "--get-regexp", `^(prek\.managedhook|hook\..*\.event|core\.hookspath)$`)
+	cmd.Dir = mainDir
+	cmd.Env = harness.MergeEnv(map[string]string{"GIT_TERMINAL_PROMPT": "0"})
+	harness.ConfigureProcessGroup(cmd)
+	out, err := cmd.Output()
+	if err == nil {
+		return strings.TrimSpace(string(out)) != "", nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, err
+}
+
+func (g *GitManager) ensurePrekHooksLocked(ctx context.Context, mainDir string) error {
+	if !hasPrekConfig(mainDir) {
+		return nil
+	}
+
+	prekBin := g.PrekBin
+	if prekBin == "" {
+		prekBin = "prek"
+	}
+	prekPath, err := exec.LookPath(prekBin)
+	if err != nil {
+		return nil
+	}
+
+	installed, err := g.hasInstalledHooksLocked(ctx, mainDir)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		g.log().Warn("failed to inspect existing git hooks; skipping prek install", "dir", mainDir, "err", err)
+		return nil
+	}
+	if installed {
+		return nil
+	}
+
+	timeout := g.PrekTimeout
+	if timeout <= 0 {
+		timeout = defaultPrekTimeout
+	}
+	prekCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(prekCtx, prekPath, "install", "--allow-missing-config")
+	cmd.Dir = mainDir
+	cmd.Env = harness.MergeEnv(nil)
+	harness.ConfigureProcessGroup(cmd)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		g.log().Warn("prek install failed; continuing without hooks", "dir", mainDir, "err", err, "output", harness.Truncate(out.String(), 400))
+		return nil
+	}
+	g.log().Info("installed prek hooks", "dir", mainDir)
+	return nil
+}
+
 func (g *GitManager) addWorktreeLocked(ctx context.Context, mainDir, wtDir, branchName, baseBranch, defaultBranch string) error {
 	localExists := g.refExists(ctx, mainDir, "refs/heads/"+branchName)
 	remoteExists := g.refExists(ctx, mainDir, "refs/remotes/origin/"+branchName)
 
+	// Use --no-checkout followed by git reset --hard so repo post-checkout / post-merge hooks
+	// (e.g., installed via prek) never run under repoLock or block Worktree creation
+	// before Dotfiles Overlay and setup_cmd have run.
+	populate := func(target string) error {
+		if _, err := g.runGit(ctx, wtDir, "", "reset", "--hard", target); err != nil {
+			_, _ = g.runGit(context.Background(), mainDir, "", "worktree", "remove", "--force", wtDir)
+			_ = os.RemoveAll(wtDir)
+			_, _ = g.runGit(context.Background(), mainDir, "", "worktree", "prune")
+			return fmt.Errorf("git reset --hard %s in worktree: %w", target, err)
+		}
+		return nil
+	}
+
 	switch {
 	case localExists:
-		if _, err := g.runGit(ctx, mainDir, "", "worktree", "add", wtDir, branchName); err != nil {
+		if _, err := g.runGit(ctx, mainDir, "", "worktree", "add", "--no-checkout", wtDir, branchName); err != nil {
 			return fmt.Errorf("git worktree add %s: %w", branchName, err)
 		}
+		target := "HEAD"
 		if remoteExists {
-			_, _ = g.runGit(ctx, wtDir, "", "merge", "--ff-only", "origin/"+branchName)
+			if _, err := g.runGit(ctx, wtDir, "", "merge-base", "--is-ancestor", "HEAD", "origin/"+branchName); err == nil {
+				target = "origin/" + branchName
+			}
 		}
-		return nil
+		return populate(target)
 	case remoteExists:
-		if _, err := g.runGit(ctx, mainDir, "", "worktree", "add", "-b", branchName, "--track", wtDir, "origin/"+branchName); err != nil {
+		if _, err := g.runGit(ctx, mainDir, "", "worktree", "add", "--no-checkout", "-b", branchName, "--track", wtDir, "origin/"+branchName); err != nil {
 			return fmt.Errorf("git worktree add tracking origin/%s: %w", branchName, err)
 		}
-		return nil
+		return populate("HEAD")
 	default:
 		startRef := "origin/" + baseBranch
 		if !g.refExists(ctx, mainDir, "refs/remotes/origin/"+baseBranch) {
@@ -293,10 +473,10 @@ func (g *GitManager) addWorktreeLocked(ctx context.Context, mainDir, wtDir, bran
 				startRef = "HEAD"
 			}
 		}
-		if _, err := g.runGit(ctx, mainDir, "", "worktree", "add", "-b", branchName, wtDir, startRef); err != nil {
+		if _, err := g.runGit(ctx, mainDir, "", "worktree", "add", "--no-checkout", "-b", branchName, wtDir, startRef); err != nil {
 			return fmt.Errorf("git worktree add -b %s from %s: %w", branchName, startRef, err)
 		}
-		return nil
+		return populate("HEAD")
 	}
 }
 
