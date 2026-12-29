@@ -14,7 +14,7 @@ import (
 
 func TestAgyContract_StartToolAndResume(t *testing.T) {
 	tmp := t.TempDir()
-	if err := os.WriteFile(filepath.Join(tmp, "secret.txt"), []byte("FOREGENT_OK_42\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, "test-secret.txt"), []byte("FOREGENT_OK_42\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -26,20 +26,25 @@ func TestAgyContract_StartToolAndResume(t *testing.T) {
 		mu.Unlock()
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
 	h, err := NewAgy("agy").Start(ctx, RunRequest{
 		WorkDir: tmp,
 		Model:   "gemini-helium-low",
-		Prompt:  "Read secret.txt and reply with its exact contents only.",
+		Prompt:  "Read test-secret.txt and reply with its exact contents only.",
 	}, emit)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	stop1 := context.AfterFunc(ctx, func() { _ = h.Stop(context.Background()) })
 	res, err := h.Wait()
+	stop1()
 	if err != nil {
 		t.Fatalf("Wait: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("Turn 1 timed out: %v", ctx.Err())
 	}
 	if res.HarnessSessionID == "" {
 		t.Fatal("expected non-empty HarnessSessionID")
@@ -71,14 +76,19 @@ func TestAgyContract_StartToolAndResume(t *testing.T) {
 		WorkDir:         tmp,
 		Model:           "gemini-helium-low",
 		ResumeSessionID: res.HarnessSessionID,
-		Prompt:          "What exact code was in secret.txt?",
+		Prompt:          "What exact code was in test-secret.txt?",
 	}, nil)
 	if err != nil {
 		t.Fatalf("Resume Start: %v", err)
 	}
+	stop2 := context.AfterFunc(ctx, func() { _ = h2.Stop(context.Background()) })
 	res2, err := h2.Wait()
+	stop2()
 	if err != nil {
 		t.Fatalf("Resume Wait: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("Resume timed out: %v", ctx.Err())
 	}
 	if !strings.Contains(res2.FinalText, "FOREGENT_OK_42") {
 		t.Fatalf("resumed FinalText = %q, want FOREGENT_OK_42", res2.FinalText)
