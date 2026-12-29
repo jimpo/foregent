@@ -15,6 +15,7 @@ import (
 const defaultACPSteerAckWindow = 200 * time.Millisecond
 
 // ACP adapts any Agent Client Protocol (ACP) CLI speaking JSON-RPC 2.0 over stdio.
+// Construct instances via NewACP.
 type ACP struct {
 	name   string
 	Binary string
@@ -26,14 +27,10 @@ func NewACP(name, binary string, args []string) *ACP {
 	if binary == "" {
 		binary = name
 	}
-	var copiedArgs []string
-	if len(args) > 0 {
-		copiedArgs = append([]string(nil), args...)
-	}
 	return &ACP{
 		name:   name,
 		Binary: binary,
-		Args:   copiedArgs,
+		Args:   append([]string(nil), args...),
 	}
 }
 
@@ -44,8 +41,13 @@ func (a *ACP) Start(ctx context.Context, req RunRequest, emit func(NormalizedEve
 		return nil, ctx.Err()
 	}
 
+	name := a.name
+	if name == "" {
+		name = "acp"
+	}
+
 	h := &acpHandle{
-		name:           a.name,
+		name:           name,
 		emit:           emit,
 		steerAckWindow: defaultACPSteerAckWindow,
 		pending:        make(map[int64]chan acpRPCResponse),
@@ -176,10 +178,6 @@ func (h *acpHandle) handshakeAndStart(ctx context.Context, req RunRequest) error
 
 	id := h.reqSeq.Add(1)
 	h.mu.Lock()
-	if h.proc.isStdinClosed() {
-		h.mu.Unlock()
-		return errSteerClosed
-	}
 	h.activePrompts[id] = nil
 	h.mu.Unlock()
 
@@ -206,25 +204,15 @@ func parseACPCapabilities(raw json.RawMessage) (supportsResume, supportsLoad boo
 	var res struct {
 		AgentCapabilities struct {
 			LoadSession         bool `json:"loadSession"`
-			LoadSessionSnake    bool `json:"load_session"`
 			SessionCapabilities struct {
 				Resume json.RawMessage `json:"resume"`
 			} `json:"sessionCapabilities"`
-			SessionCapabilitiesSnake struct {
-				Resume json.RawMessage `json:"resume"`
-			} `json:"session_capabilities"`
 		} `json:"agentCapabilities"`
 	}
 	_ = json.Unmarshal(raw, &res)
-	supportsLoad = res.AgentCapabilities.LoadSession || res.AgentCapabilities.LoadSessionSnake
-	supportsResume = hasNonNullJSON(res.AgentCapabilities.SessionCapabilities.Resume) ||
-		hasNonNullJSON(res.AgentCapabilities.SessionCapabilitiesSnake.Resume)
+	supportsLoad = res.AgentCapabilities.LoadSession
+	supportsResume = rawJSONSummary(res.AgentCapabilities.SessionCapabilities.Resume) != ""
 	return supportsResume, supportsLoad
-}
-
-func hasNonNullJSON(raw json.RawMessage) bool {
-	trimmed := strings.TrimSpace(string(raw))
-	return trimmed != "" && trimmed != "null"
 }
 
 func (h *acpHandle) setupSession(ctx context.Context, req RunRequest, supportsResume, supportsLoad bool) (string, error) {
@@ -282,10 +270,6 @@ func (h *acpHandle) call(ctx context.Context, method string, params any) (json.R
 	respCh := make(chan acpRPCResponse, 1)
 
 	h.mu.Lock()
-	if h.proc.isStdinClosed() {
-		h.mu.Unlock()
-		return nil, errSteerClosed
-	}
 	h.pending[id] = respCh
 	h.mu.Unlock()
 
@@ -346,7 +330,7 @@ func (h *acpHandle) Steer(ctx context.Context, message string) error {
 	earlierDone := make(chan struct{})
 
 	h.mu.Lock()
-	if h.stopped || h.turnCompleted || h.proc.isStdinClosed() || h.sessionID == "" {
+	if h.stopped || h.turnCompleted || h.sessionID == "" {
 		h.mu.Unlock()
 		return errSteerClosed
 	}
@@ -355,10 +339,6 @@ func (h *acpHandle) Steer(ctx context.Context, message string) error {
 	h.steerWaiters[id] = earlierDone
 	ackWindow := h.steerAckWindow
 	h.mu.Unlock()
-
-	if ackWindow <= 0 {
-		ackWindow = defaultACPSteerAckWindow
-	}
 
 	defer func() {
 		h.mu.Lock()
@@ -401,6 +381,7 @@ func (h *acpHandle) Steer(ctx context.Context, message string) error {
 	case <-timer.C:
 		return nil
 	case <-ctx.Done():
+		// The prompt was already written; cancellation/timeout leaves delivery unconfirmed.
 		return ctx.Err()
 	}
 }
@@ -462,11 +443,11 @@ func (h *acpHandle) Wait() (RunResult, error) {
 	if h.lastErr != "" {
 		return res, errors.New(h.lastErr)
 	}
-	if !h.sawResult {
-		return res, fmt.Errorf("%s exited without emitting a prompt result", h.name)
-	}
 	if h.unfinishedPrompts > 0 {
 		return res, fmt.Errorf("%s exited with %d unfinished prompt(s)", h.name, h.unfinishedPrompts)
+	}
+	if !h.sawResult {
+		return res, fmt.Errorf("%s exited without emitting a prompt result", h.name)
 	}
 	return res, nil
 }
@@ -534,6 +515,7 @@ func (h *acpHandle) handlePromptResponse(id int64, msg acpWireMessage) {
 		return
 	}
 	delete(h.activePrompts, id)
+	_, steerStillWaiting := h.steerWaiters[id]
 	remaining := len(h.activePrompts)
 	if remaining == 0 {
 		h.turnCompleted = true
@@ -559,6 +541,11 @@ func (h *acpHandle) handlePromptResponse(id int64, msg acpWireMessage) {
 				}
 			}
 			h.mu.Unlock()
+		} else if !steerStillWaiting {
+			h.flushBuffers(true, true)
+			if h.emit != nil {
+				h.emit(NormalizedEvent{Kind: EventError, Body: resp.Err})
+			}
 		}
 		return
 	}
@@ -604,9 +591,6 @@ func parseACPPromptResult(raw json.RawMessage, wasInterrupted bool) (lastErr str
 }
 
 func (h *acpHandle) replyServerRequest(rawID json.RawMessage, method string, params json.RawMessage) {
-	var id any
-	_ = json.Unmarshal(rawID, &id)
-
 	if method == "session/request_permission" {
 		var p struct {
 			Options []struct {
@@ -630,7 +614,7 @@ func (h *acpHandle) replyServerRequest(rawID json.RawMessage, method string, par
 		}
 		_ = h.sendJSON(map[string]any{
 			"jsonrpc": "2.0",
-			"id":      id,
+			"id":      rawID,
 			"result": map[string]any{
 				"outcome": outcome,
 			},
@@ -640,7 +624,7 @@ func (h *acpHandle) replyServerRequest(rawID json.RawMessage, method string, par
 
 	_ = h.sendJSON(map[string]any{
 		"jsonrpc": "2.0",
-		"id":      id,
+		"id":      rawID,
 		"error": map[string]any{
 			"code":    -32601,
 			"message": "unsupported server request: " + method,
@@ -652,7 +636,7 @@ func selectACPPermissionOption(options []struct {
 	OptionID string `json:"optionId"`
 	Kind     string `json:"kind"`
 }) string {
-	var allowOnce, fallback string
+	var allowOnce string
 	for _, opt := range options {
 		if opt.OptionID == "" {
 			continue
@@ -664,16 +648,9 @@ func selectACPPermissionOption(options []struct {
 			if allowOnce == "" {
 				allowOnce = opt.OptionID
 			}
-		default:
-			if fallback == "" {
-				fallback = opt.OptionID
-			}
 		}
 	}
-	if allowOnce != "" {
-		return allowOnce
-	}
-	return fallback
+	return allowOnce
 }
 
 type acpTextContent struct {
@@ -901,18 +878,24 @@ func (h *acpHandle) flushBuffers(flushThought, flushText bool) {
 
 func (h *acpHandle) popBufferedLocked(flushThought, flushText bool) []NormalizedEvent {
 	var events []NormalizedEvent
-	if flushThought && h.thoughtBuf.Len() > 0 {
-		if thought := strings.TrimSpace(h.thoughtBuf.String()); thought != "" {
-			events = append(events, NormalizedEvent{Kind: EventThought, Body: thought})
+	if flushThought {
+		if h.thoughtBuf.Len() > 0 {
+			if thought := strings.TrimSpace(h.thoughtBuf.String()); thought != "" {
+				events = append(events, NormalizedEvent{Kind: EventThought, Body: thought})
+			}
+			h.thoughtBuf.Reset()
 		}
-		h.thoughtBuf.Reset()
+		h.thoughtMsgID = ""
 	}
-	if flushText && h.textBuf.Len() > 0 {
-		if text := strings.TrimSpace(h.textBuf.String()); text != "" {
-			h.finalText = text
-			events = append(events, NormalizedEvent{Kind: EventText, Body: text})
+	if flushText {
+		if h.textBuf.Len() > 0 {
+			if text := strings.TrimSpace(h.textBuf.String()); text != "" {
+				h.finalText = text
+				events = append(events, NormalizedEvent{Kind: EventText, Body: text})
+			}
+			h.textBuf.Reset()
 		}
-		h.textBuf.Reset()
+		h.textMsgID = ""
 	}
 	return events
 }

@@ -342,6 +342,10 @@ done
 		}
 
 		<-toolStarted
+		ah := h.(*acpHandle)
+		ah.mu.Lock()
+		ah.steerAckWindow = 2 * time.Second
+		ah.mu.Unlock()
 		err = h.Steer(context.Background(), "rejected steer")
 		if err == nil || !strings.Contains(err.Error(), "prompt already active") {
 			t.Fatalf("expected Steer rejection error, got %v", err)
@@ -417,6 +421,147 @@ done
 	if !strings.Contains(replies, `-32601`) {
 		t.Fatalf("expected -32601 error for unknown server request, got:\n%s", replies)
 	}
+}
+
+func TestACPLateSteerRejectionAndRejectOnlyPermission(t *testing.T) {
+	t.Run("late steer rejection after ack window emits EventError while prompt 1 completes", func(t *testing.T) {
+		tmp := t.TempDir()
+		script := filepath.Join(tmp, "fake-acp-late-reject")
+		trigger := filepath.Join(tmp, "emit-late-error")
+		code := `#!/bin/sh
+prompt_count=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+      ;;
+    *'"method":"session/new"'*)
+      echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"late-sess"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      prompt_count=$((prompt_count + 1))
+      if [ "$prompt_count" -eq 1 ]; then
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"late-sess","update":{"sessionUpdate":"tool_call","toolCallId":"tc-late","name":"bash","status":"in_progress"}}}'
+      else
+        while [ ! -f ` + trigger + ` ]; do
+          sleep 0.01
+        done
+        echo '{"jsonrpc":"2.0","id":4,"error":{"code":-32600,"message":"late steer rejected"}}'
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"late-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Prompt 1 finished"}}}}'
+        echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      fi
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(script, []byte(code), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		toolStarted := make(chan struct{})
+		var once sync.Once
+		var mu sync.Mutex
+		var events []NormalizedEvent
+		h, err := NewACP("acp", script, nil).Start(context.Background(), RunRequest{WorkDir: tmp, Prompt: "go"}, func(ev NormalizedEvent) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+			if ev.Kind == EventActionStart {
+				once.Do(func() { close(toolStarted) })
+			}
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		<-toolStarted
+		ah := h.(*acpHandle)
+		ah.mu.Lock()
+		ah.steerAckWindow = 20 * time.Millisecond
+		ah.mu.Unlock()
+
+		if err := h.Steer(context.Background(), "late steer"); err != nil {
+			t.Fatalf("expected Steer to return nil past ack window, got %v", err)
+		}
+		if err := os.WriteFile(trigger, []byte("go\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := h.Wait()
+		if err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		if res.FinalText != "Prompt 1 finished" {
+			t.Fatalf("FinalText = %q, want Prompt 1 finished", res.FinalText)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		var errEvents []string
+		for _, ev := range events {
+			if ev.Kind == EventError {
+				errEvents = append(errEvents, ev.Body)
+			}
+		}
+		if len(errEvents) != 1 || !strings.Contains(errEvents[0], "late steer rejected") {
+			t.Fatalf("expected 1 EventError with late steer rejected, got %#v (all events: %+v)", errEvents, events)
+		}
+	})
+
+	t.Run("reject-only permission cancels and preserves large integer request ID", func(t *testing.T) {
+		tmp := t.TempDir()
+		script := filepath.Join(tmp, "fake-acp-reject-perm")
+		repliesLog := filepath.Join(tmp, "replies.jsonl")
+		code := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+      ;;
+    *'"method":"session/new"'*)
+      echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"rej-perm-sess"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      echo '{"jsonrpc":"2.0","id":9007199254740993,"method":"session/request_permission","params":{"options":[{"optionId":"opt-rej-once","kind":"reject_once"},{"optionId":"opt-rej-always","kind":"reject_always"}]}}'
+      ;;
+    *'"id":9007199254740993'*)
+      printf '%s\n' "$line" >> ` + repliesLog + `
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rej-perm-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Cancelled perm"}}}}'
+      echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(script, []byte(code), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		h, err := NewACP("acp", script, nil).Start(context.Background(), RunRequest{WorkDir: tmp, Prompt: "go"}, nil)
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		res, err := h.Wait()
+		if err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		if res.FinalText != "Cancelled perm" {
+			t.Fatalf("FinalText = %q, want Cancelled perm", res.FinalText)
+		}
+		repliesBytes, err := os.ReadFile(repliesLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replies := string(repliesBytes)
+		if !strings.Contains(replies, `"id":9007199254740993`) {
+			t.Fatalf("expected large integer ID 9007199254740993 preserved, got:\n%s", replies)
+		}
+		if !strings.Contains(replies, `"outcome":{"outcome":"cancelled"}`) {
+			t.Fatalf("expected cancelled outcome when only reject options exist, got:\n%s", replies)
+		}
+		if strings.Contains(replies, "opt-rej") {
+			t.Fatalf("expected reject option never selected, got:\n%s", replies)
+		}
+	})
 }
 
 func TestACPStopSendsCancelAndInterruptsHungProcess(t *testing.T) {
@@ -517,7 +662,7 @@ func TestACPFailureCases(t *testing.T) {
 		{
 			name:     "missing prompt response on early exit",
 			promptOp: `exit 0`,
-			wantErr:  "exited without emitting a prompt result",
+			wantErr:  "exited with 1 unfinished prompt(s)",
 		},
 		{
 			name:     "json-rpc error on prompt",
