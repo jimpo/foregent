@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -98,7 +99,6 @@ func postSigned(t *testing.T, h http.Handler, secret, event, delivery string, pa
 func testGHConfig(t *testing.T) *config.Config {
 	t.Helper()
 	cfg, err := config.Parse([]byte(`
-github_bot_username = "foregent-bot"
 allowed_github_bots = ["coderabbitai[bot]"]
 
 [repos.foregent]
@@ -117,7 +117,7 @@ func TestWebhookSignatureAndTrustFilters(t *testing.T) {
 	sink := newRecordingSink()
 
 	// Unconfigured secret fails closed with 503.
-	hNoSecret := NewWebhookHandler(cfg, "", nil, sink, nil)
+	hNoSecret := NewWebhookHandler(cfg, "", "foregent[bot]", nil, sink, nil)
 	req := httptest.NewRequest(http.MethodPost, "/webhooks/github", strings.NewReader(`{}`))
 	rec := httptest.NewRecorder()
 	hNoSecret.ServeHTTP(rec, req)
@@ -125,7 +125,7 @@ func TestWebhookSignatureAndTrustFilters(t *testing.T) {
 		t.Fatalf("empty secret HTTP = %d, want 503", rec.Code)
 	}
 
-	h := NewWebhookHandler(cfg, "sec", nil, sink, nil)
+	h := NewWebhookHandler(cfg, "sec", "foregent[bot]", nil, sink, nil)
 
 	// Bad signature -> 401.
 	badReq := httptest.NewRequest(http.MethodPost, "/webhooks/github", strings.NewReader(`{}`))
@@ -175,7 +175,7 @@ func TestWebhookSignatureAndTrustFilters(t *testing.T) {
 	postSigned(t, h, "sec", "pull_request_review", "d4", map[string]any{
 		"action":     "submitted",
 		"repository": map[string]any{"full_name": "jimpo/foregent"},
-		"sender":     map[string]any{"login": "foregent-bot"},
+		"sender":     map[string]any{"login": "foregent[bot]"},
 		"review":     map[string]any{"state": "commented", "body": "self", "author_association": "COLLABORATOR"},
 		"pull_request": map[string]any{
 			"number": 1,
@@ -216,13 +216,13 @@ func TestWebhookSignatureAndTrustFilters(t *testing.T) {
 func TestWorkflowRunStaleSHAAndBotSender(t *testing.T) {
 	cfg := testGHConfig(t)
 	sink := newRecordingSink()
-	h := NewWebhookHandler(cfg, "sec", nil, sink, nil)
+	h := NewWebhookHandler(cfg, "sec", "foregent[bot]", nil, sink, nil)
 
 	// 1. Green run -> ignored.
 	postSigned(t, h, "sec", "workflow_run", "w1", map[string]any{
 		"action":     "completed",
 		"repository": map[string]any{"full_name": "jimpo/foregent"},
-		"sender":     map[string]any{"login": "foregent-bot"},
+		"sender":     map[string]any{"login": "foregent[bot]"},
 		"workflow_run": map[string]any{
 			"name":            "CI",
 			"conclusion":      "success",
@@ -236,7 +236,7 @@ func TestWorkflowRunStaleSHAAndBotSender(t *testing.T) {
 	postSigned(t, h, "sec", "workflow_run", "w2", map[string]any{
 		"action":     "completed",
 		"repository": map[string]any{"full_name": "jimpo/foregent"},
-		"sender":     map[string]any{"login": "foregent-bot"},
+		"sender":     map[string]any{"login": "foregent[bot]"},
 		"workflow_run": map[string]any{
 			"name":            "CI",
 			"conclusion":      "failure",
@@ -249,11 +249,11 @@ func TestWorkflowRunStaleSHAAndBotSender(t *testing.T) {
 		},
 	})
 
-	// 3. Matching failure authored by foregent-bot -> MUST wake (workflow_run exempt from self-bot filter).
+	// 3. Matching failure authored by foregent[bot] -> MUST wake (workflow_run exempt from self-bot filter).
 	postSigned(t, h, "sec", "workflow_run", "w3", map[string]any{
 		"action":     "completed",
 		"repository": map[string]any{"full_name": "jimpo/foregent"},
-		"sender":     map[string]any{"login": "foregent-bot"},
+		"sender":     map[string]any{"login": "foregent[bot]"},
 		"workflow_run": map[string]any{
 			"name":            "CI",
 			"conclusion":      "failure",
@@ -275,7 +275,7 @@ func TestWorkflowRunStaleSHAAndBotSender(t *testing.T) {
 func TestUntrustedTextBlockedOnDismissAndThreadAndDedupe(t *testing.T) {
 	cfg := testGHConfig(t)
 	sink := newRecordingSink()
-	h := NewWebhookHandler(cfg, "sec", nil, sink, nil)
+	h := NewWebhookHandler(cfg, "sec", "foregent[bot]", nil, sink, nil)
 
 	// 1. Stranger wrote a review (NONE), maintainer dismisses it -> stranger body MUST NOT appear.
 	postSigned(t, h, "sec", "pull_request_review", "d-dismiss", map[string]any{
@@ -368,8 +368,13 @@ func TestUntrustedTextBlockedOnDismissAndThreadAndDedupe(t *testing.T) {
 }
 
 func TestClientForkNullErrorsAndLiveWorkflowSHA(t *testing.T) {
+	_, pkcs1PEM, _ := generateTestRSAKeys(t)
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/app/installations/1/access_tokens":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"token":"gh-tok-1","expires_at":%q}`, time.Now().UTC().Add(time.Hour).Format(time.RFC3339))
 		case "/repos/jimpo/foregent/pulls/50":
 			// Fork PR
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -407,8 +412,18 @@ func TestClientForkNullErrorsAndLiveWorkflowSHA(t *testing.T) {
 	cfg := testGHConfig(t)
 	sink := newRecordingSink()
 	sink.tracked["jimpo/foregent"] = []string{"JIM-50", "JIM-51", "JIM-52"}
-	client := NewClient(srv.URL, "gh-tok", srv.Client())
-	h := NewWebhookHandler(cfg, "sec", client, sink, nil)
+	auth1, err := NewAppAuth(AppAuthOptions{
+		APIURL:         srv.URL,
+		AppID:          "1",
+		PrivateKeyPEM:  pkcs1PEM,
+		InstallationID: 1,
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(srv.URL, auth1, srv.Client())
+	h := NewWebhookHandler(cfg, "sec", "foregent[bot]", client, sink, nil)
 
 	// 1. issue_comment on fork PR #50 and deleted-fork PR #51 must both be dropped.
 	for _, prNum := range []int{50, 51} {
@@ -425,7 +440,7 @@ func TestClientForkNullErrorsAndLiveWorkflowSHA(t *testing.T) {
 	postSigned(t, h, "sec", "workflow_run", "wf-live-stale", map[string]any{
 		"action":     "completed",
 		"repository": map[string]any{"full_name": "jimpo/foregent"},
-		"sender":     map[string]any{"login": "foregent-bot", "type": "Bot"},
+		"sender":     map[string]any{"login": "foregent[bot]", "type": "Bot"},
 		"workflow_run": map[string]any{
 			"name":            "CI",
 			"conclusion":      "failure",
@@ -452,24 +467,42 @@ func TestClientForkNullErrorsAndLiveWorkflowSHA(t *testing.T) {
 
 	// 4. ConflictingPRs must fail closed on fork & null headRepository, and use caller's resolver.
 	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"data": map[string]any{
-				"repository": map[string]any{
-					"pullRequests": map[string]any{
-						"nodes": []map[string]any{
-							{"number": 1, "headRefName": "jim/jim-50", "headRepository": map[string]any{"nameWithOwner": "evil/foregent"}, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"},
-							{"number": 2, "headRefName": "jim/jim-51", "headRepository": nil, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"},
-							{"number": 3, "headRefName": "dev-2/jim-52-fix", "headRepository": map[string]any{"nameWithOwner": "jimpo/foregent"}, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"},
-							{"number": 4, "headRefName": "jim/jim-999-follow-up-to-jim-52", "headRepository": map[string]any{"nameWithOwner": "jimpo/foregent"}, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"},
+		switch r.URL.Path {
+		case "/app/installations/1/access_tokens":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"token":"gh-tok-2","expires_at":%q}`, time.Now().UTC().Add(time.Hour).Format(time.RFC3339))
+		case "/graphql":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"nodes": []map[string]any{
+								{"number": 1, "headRefName": "jim/jim-50", "headRepository": map[string]any{"nameWithOwner": "evil/foregent"}, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"},
+								{"number": 2, "headRefName": "jim/jim-51", "headRepository": nil, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"},
+								{"number": 3, "headRefName": "dev-2/jim-52-fix", "headRepository": map[string]any{"nameWithOwner": "jimpo/foregent"}, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"},
+								{"number": 4, "headRefName": "jim/jim-999-follow-up-to-jim-52", "headRepository": map[string]any{"nameWithOwner": "jimpo/foregent"}, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"},
+							},
 						},
 					},
 				},
-			},
-		})
+			})
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer srv2.Close()
 
-	c2 := NewClient(srv2.URL, "gh-tok", srv2.Client())
+	auth2, err := NewAppAuth(AppAuthOptions{
+		APIURL:         srv2.URL,
+		AppID:          "1",
+		PrivateKeyPEM:  pkcs1PEM,
+		InstallationID: 1,
+		HTTPClient:     srv2.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2 := NewClient(srv2.URL, auth2, srv2.Client())
 	conflicts, err := c2.ConflictingPRs(context.Background(), "jimpo/foregent", "main", func(branch string) string {
 		// Exact branch match resolves dev-2/jim-52-fix -> JIM-52; otherwise first key only (so JIM-999 does NOT resolve to JIM-52).
 		if branch == "dev-2/jim-52-fix" {
@@ -494,5 +527,102 @@ func TestClientForkNullErrorsAndLiveWorkflowSHA(t *testing.T) {
 	h.ServeHTTP(rec413, req413)
 	if rec413.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized webhook HTTP = %d, want 413", rec413.Code)
+	}
+}
+
+func TestClientRefreshesOn401(t *testing.T) {
+	_, pkcs1PEM, _ := generateTestRSAKeys(t)
+
+	var mu sync.Mutex
+	tokenSeq := 0
+	prCalls := 0
+	gqlCalls := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/app/installations/1/access_tokens":
+			tokenSeq++
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"token":"tok-%d","expires_at":%q}`, tokenSeq, time.Now().UTC().Add(time.Hour).Format(time.RFC3339))
+		case "/repos/jimpo/foregent/pulls/77":
+			prCalls++
+			if prCalls == 1 {
+				if got := r.Header.Get("Authorization"); got != "Bearer tok-1" {
+					t.Errorf("first PR Authorization = %q, want Bearer tok-1", got)
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer tok-2" {
+				t.Errorf("retried PR Authorization = %q, want Bearer tok-2", got)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 77,
+				"head":   map[string]any{"ref": "jim/jim-77", "sha": "sha77", "repo": map[string]any{"full_name": "jimpo/foregent"}},
+				"base":   map[string]any{"ref": "main"},
+			})
+		case "/graphql":
+			gqlCalls++
+			if gqlCalls == 1 {
+				if got := r.Header.Get("Authorization"); got != "Bearer tok-2" {
+					t.Errorf("first GraphQL Authorization = %q, want Bearer tok-2", got)
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer tok-3" {
+				t.Errorf("retried GraphQL Authorization = %q, want Bearer tok-3", got)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"nodes": []map[string]any{
+								{"number": 77, "headRefName": "jim/jim-77", "headRepository": map[string]any{"nameWithOwner": "jimpo/foregent"}, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"},
+							},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	auth, err := NewAppAuth(AppAuthOptions{
+		APIURL:         srv.URL,
+		AppID:          "1",
+		PrivateKeyPEM:  pkcs1PEM,
+		InstallationID: 1,
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(srv.URL, auth, srv.Client())
+
+	pr, err := client.GetPullRequest(context.Background(), "jimpo/foregent", 77)
+	if err != nil {
+		t.Fatalf("GetPullRequest failed after 401: %v", err)
+	}
+	if pr.Number != 77 || pr.HeadSHA != "sha77" {
+		t.Fatalf("unexpected PR: %+v", pr)
+	}
+
+	conflicts, err := client.ConflictingPRs(context.Background(), "jimpo/foregent", "main", ExtractIssueKey)
+	if err != nil {
+		t.Fatalf("ConflictingPRs failed after 401: %v", err)
+	}
+	if len(conflicts) != 1 || conflicts["JIM-77"].Number != 77 {
+		t.Fatalf("unexpected conflicts: %+v", conflicts)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if tokenSeq != 3 || prCalls != 2 || gqlCalls != 2 {
+		t.Fatalf("unexpected call counts: tokens=%d pr=%d gql=%d", tokenSeq, prCalls, gqlCalls)
 	}
 }

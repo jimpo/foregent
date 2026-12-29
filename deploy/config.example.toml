@@ -2,8 +2,6 @@
 # Reload by rolling the Kubernetes Deployment (replicas: 1, strategy: Recreate).
 
 default_harness = "agy"
-# Required when GITHUB_WEBHOOK_SECRET is configured (prevents self-reply webhook loops).
-github_bot_username = "my-agent-bot"
 allowed_github_bots = []
 debounce_seconds = 5
 

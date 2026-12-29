@@ -3,16 +3,24 @@ package sim
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +28,27 @@ import (
 
 	"github.com/jimpo/foregent/internal/linear"
 )
+
+var (
+	simRSAOnce sync.Once
+	simRSAKey  *rsa.PrivateKey
+	simRSAPEM  string
+)
+
+func getSimRSAKey() (*rsa.PrivateKey, string) {
+	simRSAOnce.Do(func() {
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			panic(fmt.Sprintf("sim generate rsa key: %v", err))
+		}
+		simRSAKey = key
+		simRSAPEM = string(pem.EncodeToMemory(&pem.Block{
+			Type:  "RSA PRIVATE KEY",
+			Bytes: x509.MarshalPKCS1PrivateKey(key),
+		}))
+	})
+	return simRSAKey, simRSAPEM
+}
 
 // RecordedActivity is one createAgentActivity mutation received by the simulator.
 type RecordedActivity struct {
@@ -49,15 +78,21 @@ type CreateIssueOpts struct {
 // Sim is a wire-level fake Linear (and GitHub) HTTP server that speaks real
 // OAuth, GraphQL, and HMAC-signed webhook protocols against an unmodified Coordinator.
 type Sim struct {
-	LinearWebhookSecret string
-	GitHubWebhookSecret string
-	AppUserID           string
-	CoordinatorURL      string
+	LinearWebhookSecret   string
+	GitHubWebhookSecret   string
+	AppUserID             string
+	CoordinatorURL        string
+	GitHubAppID           string
+	GitHubAppSlug         string
+	GitHubBotUserID       int64
+	GitHubAppPrivateKeyPEM string
 
 	server *httptest.Server
 
-	seq        atomic.Int64
-	tokenCount atomic.Int64
+	seq          atomic.Int64
+	tokenCount   atomic.Int64
+	ghTokenCount atomic.Int64
+	ghPubKey     *rsa.PublicKey
 
 	mu         sync.Mutex
 	validToken string
@@ -69,6 +104,8 @@ type Sim struct {
 	notifyCh   chan struct{}
 
 	// GitHub simulation state (used in M3).
+	ghForce401      bool
+	ghInstallations map[string]int64
 	ghPulls         map[string]map[int]SimPR // repo -> number -> PR
 	ghMergeSequence map[string][]string      // issueKey -> sequence of mergeable states (for UNKNOWN retry tests)
 }
@@ -104,17 +141,28 @@ var defaultTeamStates = []linear.WorkflowState{
 
 // New starts a wire-level Linear + GitHub simulator on 127.0.0.1:0.
 func New(linearSecret, githubSecret string) *Sim {
+	privKey, privPEM := getSimRSAKey()
 	s := &Sim{
-		LinearWebhookSecret: linearSecret,
-		GitHubWebhookSecret: githubSecret,
-		AppUserID:           "app-user-foregent",
-		issues:              make(map[string]*simIssue),
-		issuesByID:          make(map[string]*simIssue),
-		sessions:            make(map[string]*simSession),
-		activities:          make(map[string][]RecordedActivity),
-		notifyCh:            make(chan struct{}),
-		ghPulls:             make(map[string]map[int]SimPR),
-		ghMergeSequence:     make(map[string][]string),
+		LinearWebhookSecret:    linearSecret,
+		GitHubWebhookSecret:    githubSecret,
+		AppUserID:              "app-user-foregent",
+		GitHubAppID:            "1",
+		GitHubAppSlug:          "foregent",
+		GitHubBotUserID:        123456,
+		GitHubAppPrivateKeyPEM: privPEM,
+		ghPubKey:               &privKey.PublicKey,
+		issues:                 make(map[string]*simIssue),
+		issuesByID:             make(map[string]*simIssue),
+		sessions:               make(map[string]*simSession),
+		activities:             make(map[string][]RecordedActivity),
+		notifyCh:               make(chan struct{}),
+		ghInstallations: map[string]int64{
+			"jimpo": 101,
+			"sim":   102,
+			"acme":  103,
+		},
+		ghPulls:         make(map[string]map[int]SimPR),
+		ghMergeSequence: make(map[string][]string),
 	}
 	s.server = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
 	return s
@@ -134,6 +182,23 @@ func (s *Sim) URL() string { return s.server.URL }
 func (s *Sim) SetForce401Once() {
 	s.mu.Lock()
 	s.force401 = true
+	s.mu.Unlock()
+}
+
+// AddGitHubInstallation registers or updates a GitHub App installation ID for owner.
+func (s *Sim) AddGitHubInstallation(owner string, id int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if owner = strings.ToLower(strings.TrimSpace(owner)); owner != "" && id > 0 {
+		s.ghInstallations[owner] = id
+	}
+}
+
+// SetForceGitHub401Once causes the next GitHub REST or GraphQL call to return 401
+// so GitHub App installation token refresh can be tested.
+func (s *Sim) SetForceGitHub401Once() {
+	s.mu.Lock()
+	s.ghForce401 = true
 	s.mu.Unlock()
 }
 
@@ -221,6 +286,18 @@ func (s *Sim) GetIssue(key string) (linear.Issue, bool) {
 func (s *Sim) AddPR(repo string, pr SimPR) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if owner, _, ok := strings.Cut(repo, "/"); ok && owner != "" {
+		ownerKey := strings.ToLower(owner)
+		if _, exists := s.ghInstallations[ownerKey]; !exists {
+			nextID := int64(104)
+			for _, id := range s.ghInstallations {
+				if id >= nextID {
+					nextID = id + 1
+				}
+			}
+			s.ghInstallations[ownerKey] = nextID
+		}
+	}
 	if s.ghPulls[repo] == nil {
 		s.ghPulls[repo] = make(map[int]SimPR)
 	}
@@ -569,6 +646,72 @@ func (s *Sim) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			"access_token": tok,
 			"expires_in":   3600 * 24 * 30,
 		})
+	case r.Method == http.MethodGet && r.URL.Path == "/app":
+		if !s.verifyGitHubJWT(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":   1,
+			"slug": s.GitHubAppSlug,
+		})
+	case r.Method == http.MethodGet && r.URL.Path == "/app/installations":
+		if !s.verifyGitHubJWT(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		page := r.URL.Query().Get("page")
+		if page != "" && page != "1" {
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
+		type instItem struct {
+			ID      int64 `json:"id"`
+			Account struct {
+				Login string `json:"login"`
+			} `json:"account"`
+		}
+		s.mu.Lock()
+		items := make([]instItem, 0, len(s.ghInstallations))
+		for owner, id := range s.ghInstallations {
+			var it instItem
+			it.ID = id
+			it.Account.Login = owner
+			items = append(items, it)
+		}
+		s.mu.Unlock()
+		sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
+		_ = json.NewEncoder(w).Encode(items)
+	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/app/installations/") && strings.HasSuffix(r.URL.Path, "/access_tokens"):
+		if !s.verifyGitHubJWT(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		idStr := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/app/installations/"), "/access_tokens")
+		instID, err := strconv.ParseInt(idStr, 10, 64)
+		if err != nil || instID <= 0 {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token":      fmt.Sprintf("ghs_sim_%d_%d", instID, s.ghTokenCount.Add(1)),
+			"expires_at": time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+		})
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/users/"):
+		login := strings.TrimPrefix(r.URL.Path, "/users/")
+		if login == "" || strings.Contains(login, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    s.GitHubBotUserID,
+			"login": login,
+		})
 	case r.Method == http.MethodPost && r.URL.Path == "/graphql":
 		s.handleGraphQL(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/"):
@@ -576,6 +719,47 @@ func (s *Sim) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (s *Sim) verifyGitHubJWT(r *http.Request) bool {
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || tok == "" {
+		return false
+	}
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	headerJSON, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return false
+	}
+	var header struct {
+		Alg string `json:"alg"`
+	}
+	if err := json.Unmarshal(headerJSON, &header); err != nil || header.Alg != "RS256" {
+		return false
+	}
+	claimsJSON, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var claims struct {
+		Iss string `json:"iss"`
+		Exp int64  `json:"exp"`
+	}
+	if err := json.Unmarshal(claimsJSON, &claims); err != nil {
+		return false
+	}
+	if claims.Iss != s.GitHubAppID || claims.Exp <= time.Now().Unix() {
+		return false
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return false
+	}
+	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	return rsa.VerifyPKCS1v15(s.ghPubKey, crypto.SHA256, digest[:], sig) == nil
 }
 
 func (s *Sim) handleGraphQL(w http.ResponseWriter, r *http.Request) {
@@ -590,7 +774,7 @@ func (s *Sim) handleGraphQL(w http.ResponseWriter, r *http.Request) {
 
 	// Distinguish GitHub GraphQL (repository pullRequests query) from Linear GraphQL.
 	if strings.Contains(body.Query, "pullRequests(") {
-		s.handleGitHubGraphQL(w, body.Variables)
+		s.handleGitHubGraphQL(w, r, body.Variables)
 		return
 	}
 
@@ -681,7 +865,29 @@ func (s *Sim) handleGraphQL(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Sim) checkGitHubAuthAndForce401(w http.ResponseWriter, r *http.Request) bool {
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || strings.TrimSpace(tok) == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return false
+	}
+	s.mu.Lock()
+	force := s.ghForce401
+	if force {
+		s.ghForce401 = false
+	}
+	s.mu.Unlock()
+	if force {
+		w.WriteHeader(http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
 func (s *Sim) handleGitHubREST(w http.ResponseWriter, r *http.Request) {
+	if !s.checkGitHubAuthAndForce401(w, r) {
+		return
+	}
 	// Expected: /repos/{owner}/{name}/pulls/{number}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/repos/"), "/")
 	if len(parts) != 4 || parts[2] != "pulls" {
@@ -710,7 +916,10 @@ func (s *Sim) handleGitHubREST(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Sim) handleGitHubGraphQL(w http.ResponseWriter, vars map[string]any) {
+func (s *Sim) handleGitHubGraphQL(w http.ResponseWriter, r *http.Request, vars map[string]any) {
+	if !s.checkGitHubAuthAndForce401(w, r) {
+		return
+	}
 	owner, _ := vars["owner"].(string)
 	name, _ := vars["name"].(string)
 	base, _ := vars["base"].(string)

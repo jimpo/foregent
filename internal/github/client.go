@@ -54,7 +54,7 @@ type ConflictingPR struct {
 // 2. GraphQL open PR mergeability query (on push to default_branch).
 type Client struct {
 	apiURL            string
-	token             string
+	auth              *AppAuth
 	httpClient        *http.Client
 	Logger            *slog.Logger
 	MergeabilityTries int
@@ -62,7 +62,7 @@ type Client struct {
 }
 
 // NewClient constructs a read-only GitHub API client.
-func NewClient(apiURL, token string, httpClient *http.Client) *Client {
+func NewClient(apiURL string, auth *AppAuth, httpClient *http.Client) *Client {
 	if apiURL == "" {
 		apiURL = DefaultAPIURL
 	}
@@ -71,37 +71,70 @@ func NewClient(apiURL, token string, httpClient *http.Client) *Client {
 	}
 	return &Client{
 		apiURL:            strings.TrimRight(apiURL, "/"),
-		token:             token,
+		auth:              auth,
 		httpClient:        httpClient,
 		MergeabilityTries: defaultMergeabilityTries,
 		MergeabilityWait:  defaultMergeabilityWait,
 	}
 }
 
+func (c *Client) doWithAuth(ctx context.Context, owner string, maxBytes int64, buildReq func() (*http.Request, error)) (int, []byte, error) {
+	tok, err := c.auth.InstallationToken(ctx, owner)
+	if err != nil {
+		return 0, nil, err
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := buildReq()
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+		resp.Body.Close()
+		if readErr != nil {
+			return resp.StatusCode, nil, readErr
+		}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			tok, err = c.auth.RefreshAfter401(ctx, owner, tok)
+			if err != nil {
+				return 0, nil, err
+			}
+			continue
+		}
+		return resp.StatusCode, body, nil
+	}
+	return 0, nil, fmt.Errorf("unexpected github auth retry exhaustion")
+}
+
 // GetPullRequest fetches minimal head/base metadata for repoSlug#number.
 func (c *Client) GetPullRequest(ctx context.Context, repoSlug string, number int) (*PullRequestInfo, error) {
-	if c.token == "" {
-		return nil, fmt.Errorf("GITHUB_TOKEN is not set")
+	if c.auth == nil {
+		return nil, fmt.Errorf("github app auth is not configured")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/pulls/%d", c.apiURL, repoSlug, number), nil)
-	if err != nil {
-		return nil, err
+	owner, _, ok := strings.Cut(repoSlug, "/")
+	if !ok || owner == "" {
+		return nil, fmt.Errorf("invalid github slug %q", repoSlug)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-
-	resp, err := c.httpClient.Do(req)
+	url := fmt.Sprintf("%s/repos/%s/pulls/%d", c.apiURL, repoSlug, number)
+	statusCode, body, err := c.doWithAuth(ctx, owner, 1<<20, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
+		return req, nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("get github PR %s#%d: %w", repoSlug, number, err)
 	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("github PR %s#%d HTTP %d: %s", repoSlug, number, resp.StatusCode, strings.TrimSpace(string(body)))
+	if statusCode != http.StatusOK {
+		return nil, fmt.Errorf("github PR %s#%d HTTP %d: %s", repoSlug, number, statusCode, strings.TrimSpace(string(body)))
 	}
 
 	var parsed struct {
@@ -158,11 +191,11 @@ query($owner: String!, $name: String!, $base: String!) {
 // only non-fork PRs whose branch resolves to a tracked Issue key (via resolveKey)
 // and whose mergeability is CONFLICTING or DIRTY. Retries while any tracked PR reports UNKNOWN.
 func (c *Client) ConflictingPRs(ctx context.Context, repoSlug, baseBranch string, resolveKey func(branch string) string) (map[string]ConflictingPR, error) {
-	if c.token == "" || resolveKey == nil {
+	if c.auth == nil || resolveKey == nil {
 		return nil, nil
 	}
 	owner, name, ok := strings.Cut(repoSlug, "/")
-	if !ok {
+	if !ok || owner == "" || name == "" {
 		return nil, fmt.Errorf("invalid github slug %q", repoSlug)
 	}
 
@@ -202,7 +235,7 @@ func (c *Client) ConflictingPRs(ctx context.Context, repoSlug, baseBranch string
 			}
 		}
 
-		states, err := c.fetchMergeStates(ctx, repoSlug, reqBody, resolveKey)
+		states, err := c.fetchMergeStates(ctx, repoSlug, owner, reqBody, resolveKey)
 		if err != nil {
 			if latest != nil {
 				return filterConflicting(latest), nil
@@ -226,27 +259,21 @@ func (c *Client) ConflictingPRs(ctx context.Context, repoSlug, baseBranch string
 	return filterConflicting(latest), nil
 }
 
-func (c *Client) fetchMergeStates(ctx context.Context, repoSlug string, reqBody []byte, resolveKey func(branch string) string) (map[string]ConflictingPR, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiURL+"/graphql", bytes.NewReader(reqBody))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Accept", mergeInfoPreviewAccept)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
+func (c *Client) fetchMergeStates(ctx context.Context, repoSlug, owner string, reqBody []byte, resolveKey func(branch string) string) (map[string]ConflictingPR, error) {
+	statusCode, body, err := c.doWithAuth(ctx, owner, 2<<20, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiURL+"/graphql", bytes.NewReader(reqBody))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", mergeInfoPreviewAccept)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("post github graphql: %w", err)
 	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("github graphql HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	if statusCode != http.StatusOK {
+		return nil, fmt.Errorf("github graphql HTTP %d: %s", statusCode, strings.TrimSpace(string(body)))
 	}
 
 	var parsed struct {

@@ -18,7 +18,6 @@ type Config struct {
 	DefaultHarness    string                `toml:"default_harness"`
 	DefaultModel      string                `toml:"default_model"`
 	DefaultModels     map[string]string     `toml:"default_models"`
-	GitHubBotUsername string                `toml:"github_bot_username"`
 	AllowedGitHubBots []string              `toml:"allowed_github_bots"`
 	DebounceSeconds   int                   `toml:"debounce_seconds"`
 	Repos             map[string]RepoConfig `toml:"repos"`
@@ -80,7 +79,6 @@ func Parse(data []byte) (*Config, error) {
 }
 
 func (c *Config) normalizeAndValidate() error {
-	c.GitHubBotUsername = strings.TrimSpace(c.GitHubBotUsername)
 	if c.DefaultHarness == "" {
 		c.DefaultHarness = "agy"
 	}

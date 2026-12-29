@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -89,17 +90,29 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 		Logger:              logger,
 	})
 
-	if ghSecret := os.Getenv("GITHUB_WEBHOOK_SECRET"); ghSecret != "" {
-		if strings.TrimSpace(cfg.GitHubBotUsername) == "" {
-			return fmt.Errorf("github_bot_username must be set in config when GITHUB_WEBHOOK_SECRET is configured (prevents self-reply webhook loops)")
+	ghAuth, err := loadGitHubAppAuth()
+	if err != nil {
+		return err
+	}
+	ghSecret := os.Getenv("GITHUB_WEBHOOK_SECRET")
+	if ghSecret != "" && ghAuth == nil {
+		return fmt.Errorf("GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY (or GITHUB_APP_PRIVATE_KEY_FILE) are required when GITHUB_WEBHOOK_SECRET is set")
+	}
+	var botLogin string
+	if ghAuth != nil {
+		idCtx, idCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		botID, err := ghAuth.BotIdentity(idCtx)
+		idCancel()
+		if err != nil {
+			return fmt.Errorf("discover github app bot identity: %w", err)
 		}
-		ghToken := os.Getenv("GITHUB_TOKEN")
-		if ghToken == "" {
-			logger.Warn("GITHUB_TOKEN is unset; issue_comment lookups, stale CI head_sha checks, and push-to-default conflict wakes are disabled")
-		}
-		ghClient := github.NewClient(os.Getenv("GITHUB_API_URL"), ghToken, nil)
+		botLogin = botID.Login
+		logger.Info("github app authenticated", "bot_login", botID.Login, "git_email", botID.GitAuthorEmail)
+	}
+	if ghSecret != "" {
+		ghClient := github.NewClient(os.Getenv("GITHUB_API_URL"), ghAuth, nil)
 		ghClient.Logger = logger
-		coord.SetGitHubHandler(github.NewWebhookHandler(cfg, ghSecret, ghClient, coord, logger))
+		coord.SetGitHubHandler(github.NewWebhookHandler(cfg, ghSecret, botLogin, ghClient, coord, logger))
 	}
 
 	srv := &http.Server{
@@ -179,6 +192,49 @@ func runWorker(args []string, logger *slog.Logger) error {
 
 	logger.Info("foregent worker starting", "coordinator", *coordURL, "max_concurrent_runs", *maxRuns)
 	return wk.Run(ctx)
+}
+
+func loadGitHubAppAuth() (*github.AppAuth, error) {
+	appID := strings.TrimSpace(os.Getenv("GITHUB_APP_ID"))
+	keyPEM := os.Getenv("GITHUB_APP_PRIVATE_KEY")
+	keyFile := strings.TrimSpace(os.Getenv("GITHUB_APP_PRIVATE_KEY_FILE"))
+	rawInstID := strings.TrimSpace(os.Getenv("GITHUB_INSTALLATION_ID"))
+
+	if appID == "" && strings.TrimSpace(keyPEM) == "" && keyFile == "" && rawInstID == "" {
+		return nil, nil
+	}
+	if appID == "" {
+		return nil, fmt.Errorf("GITHUB_APP_ID is required when GitHub App auth is configured")
+	}
+	if strings.TrimSpace(keyPEM) == "" {
+		if keyFile == "" {
+			return nil, fmt.Errorf("GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_FILE is required when GitHub App auth is configured")
+		}
+		data, err := os.ReadFile(keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("read GITHUB_APP_PRIVATE_KEY_FILE %s: %w", keyFile, err)
+		}
+		keyPEM = string(data)
+		if strings.TrimSpace(keyPEM) == "" {
+			return nil, fmt.Errorf("GITHUB_APP_PRIVATE_KEY_FILE %s is empty", keyFile)
+		}
+	}
+
+	var instID int64
+	if rawInstID != "" {
+		parsed, err := strconv.ParseInt(rawInstID, 10, 64)
+		if err != nil || parsed <= 0 {
+			return nil, fmt.Errorf("GITHUB_INSTALLATION_ID must be a positive integer")
+		}
+		instID = parsed
+	}
+
+	return github.NewAppAuth(github.AppAuthOptions{
+		APIURL:         os.Getenv("GITHUB_API_URL"),
+		AppID:          appID,
+		PrivateKeyPEM:  keyPEM,
+		InstallationID: instID,
+	})
 }
 
 func splitCSV(s string) []string {

@@ -6,7 +6,6 @@ func TestParseAndResolveModel(t *testing.T) {
 	raw := `
 default_harness = "agy"
 default_model = "gemini-4-neon-high"
-github_bot_username = "foregent-bot"
 
 [default_models]
 claude = "sonnet"
@@ -63,6 +62,7 @@ func TestParseValidationErrors(t *testing.T) {
 		{"bad slug", `[repos.a]` + "\n" + `github = "not-a-slug"`},
 		{"bad merge policy", `[repos.a]` + "\n" + `github = "o/r"` + "\n" + `merge_policy = "automerge"`},
 		{"unknown key", `bogus = true` + "\n" + `[repos.a]` + "\n" + `github = "o/r"`},
+		{"removed github_bot_username", `github_bot_username = "bot"` + "\n" + `[repos.a]` + "\n" + `github = "o/r"`},
 		{"bad dotfiles slug", `[repos.a]` + "\n" + `github = "o/r"` + "\n" + `[repos.a.dotfiles]` + "\n" + `repo = "bad"`},
 		{"duplicate github slug", `[repos.a]` + "\n" + `github = "Org/Repo"` + "\n" + `[repos.b]` + "\n" + `github = "org/repo"`},
 	}
@@ -72,20 +72,6 @@ func TestParseValidationErrors(t *testing.T) {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
-	}
-}
-
-func TestBotUsernameTrimmed(t *testing.T) {
-	cfg, err := Parse([]byte(`
-github_bot_username = "  foregent-bot  "
-[repos.a]
-github = "o/r"
-`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.GitHubBotUsername != "foregent-bot" {
-		t.Fatalf("GitHubBotUsername = %q, want trimmed", cfg.GitHubBotUsername)
 	}
 }
 

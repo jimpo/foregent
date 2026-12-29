@@ -45,26 +45,28 @@ type WakeSink interface {
 // WebhookHandler verifies and translates inbound GitHub webhooks into debounced
 // Coordinator wakes per ARCHITECTURE.md §5.4.
 type WebhookHandler struct {
-	cfg     *config.Config
-	secret  string
-	client  *Client
-	sink    WakeSink
-	deduper *linear.Deduper
-	logger  *slog.Logger
+	cfg      *config.Config
+	secret   string
+	botLogin string
+	client   *Client
+	sink     WakeSink
+	deduper  *linear.Deduper
+	logger   *slog.Logger
 }
 
 // NewWebhookHandler constructs a POST /webhooks/github http.Handler.
-func NewWebhookHandler(cfg *config.Config, secret string, client *Client, sink WakeSink, logger *slog.Logger) *WebhookHandler {
+func NewWebhookHandler(cfg *config.Config, secret, botLogin string, client *Client, sink WakeSink, logger *slog.Logger) *WebhookHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &WebhookHandler{
-		cfg:     cfg,
-		secret:  secret,
-		client:  client,
-		sink:    sink,
-		deduper: linear.NewDeduper(256),
-		logger:  logger,
+		cfg:      cfg,
+		secret:   secret,
+		botLogin: strings.TrimSpace(botLogin),
+		client:   client,
+		sink:     sink,
+		deduper:  linear.NewDeduper(256),
+		logger:   logger,
 	}
 }
 
@@ -243,7 +245,7 @@ func (h *WebhookHandler) process(eventType string, body []byte) {
 }
 
 func (h *WebhookHandler) isSelfBot(login string) bool {
-	return h.cfg.GitHubBotUsername != "" && strings.EqualFold(login, h.cfg.GitHubBotUsername)
+	return h.botLogin != "" && strings.EqualFold(login, h.botLogin)
 }
 
 func (h *WebhookHandler) isAllowedBot(repo config.RepoConfig, login string) bool {
@@ -579,7 +581,7 @@ func (h *WebhookHandler) handleWorkflowRun(repo config.RepoConfig, p *ghPayload)
 
 	// Double-check against current PR head.sha when a PR number & GitHub client are available
 	// so late failures from superseded force-pushes never wake the agent.
-	if prNum > 0 && wr.HeadSHA != "" && h.client != nil && h.client.token != "" {
+	if prNum > 0 && wr.HeadSHA != "" && h.client != nil && h.client.auth != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		prInfo, err := h.client.GetPullRequest(ctx, repo.GitHub, prNum)
 		cancel()

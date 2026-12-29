@@ -53,7 +53,7 @@ func (r *recordingHarness) promptsFor(key string) []string {
 	return append([]string(nil), r.prompts[key]...)
 }
 
-func setupM3Env(t *testing.T) (*sim.Sim, *recordingHarness) {
+func setupM3Env(t *testing.T) (*sim.Sim, *recordingHarness, string) {
 	t.Helper()
 	tmp := t.TempDir()
 	bare, err := sim.InitBareGitRepo(tmp, "foregent")
@@ -62,7 +62,6 @@ func setupM3Env(t *testing.T) (*sim.Sim, *recordingHarness) {
 	}
 	cfg, err := config.Parse([]byte(`
 default_harness = "agy"
-github_bot_username = "foregent-bot"
 debounce_seconds = 1
 
 [repos.foregent]
@@ -102,9 +101,21 @@ labels = ["public"]
 		StartupGrace:        -1,
 		DebounceDelay:       40 * time.Millisecond,
 	})
-	ghClient := github.NewClient(s.URL(), "gh-tok", nil)
+	ghAuth, err := github.NewAppAuth(github.AppAuthOptions{
+		APIURL:        s.URL(),
+		AppID:         s.GitHubAppID,
+		PrivateKeyPEM: s.GitHubAppPrivateKeyPEM,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	botID, err := ghAuth.BotIdentity(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ghClient := github.NewClient(s.URL(), ghAuth, nil)
 	ghClient.MergeabilityWait = 20 * time.Millisecond
-	coord.SetGitHubHandler(github.NewWebhookHandler(cfg, "gh-sec", ghClient, coord, nil))
+	coord.SetGitHubHandler(github.NewWebhookHandler(cfg, "gh-sec", botID.Login, ghClient, coord, nil))
 
 	srv := httptest.NewServer(coord.Handler())
 	t.Cleanup(func() {
@@ -153,7 +164,7 @@ labels = ["public"]
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	return s, rh
+	return s, rh, botID.Login
 }
 
 func waitResponses(t *testing.T, s *sim.Sim, sessID string, want int) {
@@ -175,7 +186,10 @@ func waitResponses(t *testing.T, s *sim.Sim, sessID string, want int) {
 }
 
 func TestM3_E2E_GitHubIssueCommentLookupAndPushConflictRetry(t *testing.T) {
-	s, rh := setupM3Env(t)
+	s, rh, botLogin := setupM3Env(t)
+	if botLogin != "foregent[bot]" {
+		t.Fatalf("discovered botLogin = %q, want foregent[bot]", botLogin)
+	}
 
 	// Create 3 Issues: JIM-100 (conflicting PR), JIM-101 (mergeable PR), JIM-102 (parent with no PR).
 	s.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-100", Title: "Conflicting PR", BranchName: "dev-2/jim-100-conflict", Labels: []string{"foregent"}})
@@ -246,6 +260,19 @@ func TestM3_E2E_GitHubIssueCommentLookupAndPushConflictRetry(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// 0c. PR review authored by auto-discovered self-bot (foregent[bot]) MUST be dropped (loop prevention).
+	if err := s.SendGitHubWebhook("pull_request_review", map[string]any{
+		"action":     "submitted",
+		"repository": map[string]any{"full_name": "jimpo/foregent"},
+		"sender":     map[string]any{"login": botLogin, "type": "Bot"},
+		"review":     map[string]any{"state": "commented", "body": "Self review", "author_association": "COLLABORATOR"},
+		"pull_request": map[string]any{
+			"number": 10,
+			"head":   map[string]any{"ref": "dev-2/jim-100-conflict", "repo": map[string]any{"full_name": "jimpo/foregent"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(120 * time.Millisecond)
 	if len(rh.promptsFor("JIM-100")) != 1 {
 		t.Fatalf("cross-repo PR webhook woke JIM-100: %+v", rh.promptsFor("JIM-100"))
@@ -300,7 +327,7 @@ func TestM3_E2E_GitHubIssueCommentLookupAndPushConflictRetry(t *testing.T) {
 }
 
 func TestM3_E2E_IssueEditAndSubIssueParentWake(t *testing.T) {
-	s, rh := setupM3Env(t)
+	s, rh, _ := setupM3Env(t)
 
 	// Create parent + child (with linked PR attachment).
 	s.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-200", Title: "Parent epic", Labels: []string{"foregent"}})

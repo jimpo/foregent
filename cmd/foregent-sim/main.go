@@ -86,7 +86,6 @@ func main() {
 	cfgTOML := fmt.Sprintf(`
 default_harness = %q
 default_model = %q
-github_bot_username = "foregent-bot"
 
 [repos.demo]
 github = "sim/demo"
@@ -114,9 +113,23 @@ worker_tags = ["sim"]
 		DebounceDelay:       100 * time.Millisecond,
 		Logger:              logger,
 	})
-	ghClient := github.NewClient(s.URL(), "sim-gh-token", nil)
+	ghAuth, err := github.NewAppAuth(github.AppAuthOptions{
+		APIURL:        s.URL(),
+		AppID:         s.GitHubAppID,
+		PrivateKeyPEM: s.GitHubAppPrivateKeyPEM,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "github app auth: %v\n", err)
+		os.Exit(1)
+	}
+	botID, err := ghAuth.BotIdentity(context.Background())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "github bot identity: %v\n", err)
+		os.Exit(1)
+	}
+	ghClient := github.NewClient(s.URL(), ghAuth, nil)
 	ghClient.MergeabilityWait = 20 * time.Millisecond
-	coord.SetGitHubHandler(github.NewWebhookHandler(cfg, "sim-gh-secret", ghClient, coord, logger))
+	coord.SetGitHubHandler(github.NewWebhookHandler(cfg, "sim-gh-secret", botID.Login, ghClient, coord, logger))
 	srv := httptest.NewServer(coord.Handler())
 	s.CoordinatorURL = srv.URL
 	defer func() {
@@ -290,7 +303,7 @@ worker_tags = ["sim"]
 				err = s.SendGitHubWebhook("workflow_run", map[string]any{
 					"action":     "completed",
 					"repository": map[string]any{"full_name": "sim/demo"},
-					"sender":     map[string]any{"login": "foregent-bot", "type": "Bot"},
+					"sender":     map[string]any{"login": botID.Login, "type": "Bot"},
 					"workflow_run": map[string]any{
 						"name": "CI", "conclusion": "failure", "head_branch": branch, "head_sha": "abc123",
 						"html_url":        "https://github.com/sim/demo/actions/runs/1",
