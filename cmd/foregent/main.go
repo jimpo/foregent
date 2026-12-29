@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -64,6 +66,7 @@ func usage() {
   foregent coordinator --config <path> [--listen :8080]
   foregent worker --coordinator <wss://...> [--work-root ~/.foregent] [--max-concurrent-runs 3] [--tags a,b] [--worker-id name]
   foregent worker activity [--ephemeral] <thought|elicitation|error> [body]
+  foregent worker plan (--done|--in-progress|--pending|--canceled <step>)... | -
   foregent status [--coordinator <url>] [--token <bearer>] [-v|--verbose] [--json]
 `)
 }
@@ -172,8 +175,13 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 }
 
 func runWorker(args []string, logger *slog.Logger) error {
-	if len(args) > 0 && args[0] == "activity" {
-		return runWorkerActivity(args[1:], os.Stdin, os.Stdout, os.Stderr)
+	if len(args) > 0 {
+		switch args[0] {
+		case "activity":
+			return runWorkerActivity(args[1:], os.Stdin, os.Stdout, os.Stderr)
+		case "plan":
+			return runWorkerPlan(args[1:], os.Stdin, os.Stdout, os.Stderr)
+		}
 	}
 
 	fs := flag.NewFlagSet("worker", flag.ContinueOnError)
@@ -223,6 +231,46 @@ func runWorker(args []string, logger *slog.Logger) error {
 	return wk.Run(ctx)
 }
 
+func linearSessionEnv() (sessionID, apiToken string, err error) {
+	sessionID = strings.TrimSpace(os.Getenv("FOREGENT_LINEAR_SESSION_ID"))
+	apiToken = strings.TrimSpace(os.Getenv("LINEAR_API_TOKEN"))
+	if sessionID == "" {
+		return "", "", fmt.Errorf("FOREGENT_LINEAR_SESSION_ID is not set")
+	}
+	if apiToken == "" {
+		return "", "", fmt.Errorf("LINEAR_API_TOKEN is not set")
+	}
+	return sessionID, apiToken, nil
+}
+
+func readStdin(ctx context.Context, stdin io.Reader, checkTTY bool, ttyErr string) ([]byte, error) {
+	if checkTTY {
+		if f, ok := stdin.(*os.File); ok {
+			if fi, err := f.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+				return nil, errors.New(ttyErr)
+			}
+		}
+	}
+	type readRes struct {
+		data []byte
+		err  error
+	}
+	ch := make(chan readRes, 1)
+	go func() {
+		data, err := io.ReadAll(stdin)
+		ch <- readRes{data: data, err: err}
+	}()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			return nil, fmt.Errorf("read stdin: %w", res.err)
+		}
+		return res.data, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("read stdin: %w", ctx.Err())
+	}
+}
+
 func runWorkerActivity(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	const activityUsage = `Usage: foregent worker activity [--ephemeral] <thought|elicitation|error> [body]
 
@@ -260,13 +308,9 @@ or "-". Do not post "response"; end your turn with your final summary instead.
 		return fmt.Errorf("--ephemeral is only supported for 'thought' activities")
 	}
 
-	sessionID := strings.TrimSpace(os.Getenv("FOREGENT_LINEAR_SESSION_ID"))
-	apiToken := strings.TrimSpace(os.Getenv("LINEAR_API_TOKEN"))
-	if sessionID == "" {
-		return fmt.Errorf("FOREGENT_LINEAR_SESSION_ID is not set")
-	}
-	if apiToken == "" {
-		return fmt.Errorf("LINEAR_API_TOKEN is not set")
+	sessionID, apiToken, err := linearSessionEnv()
+	if err != nil {
+		return err
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -277,31 +321,11 @@ or "-". Do not post "response"; end your turn with your final summary instead.
 		if len(positional) > 2 {
 			return fmt.Errorf("'-' cannot be combined with additional body arguments")
 		}
-		if len(positional) == 1 {
-			if f, ok := stdin.(*os.File); ok {
-				if fi, err := f.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
-					return fmt.Errorf("activity body required (pass an argument or pipe stdin)")
-				}
-			}
+		data, err := readStdin(ctx, stdin, len(positional) == 1, "activity body required (pass an argument or pipe stdin)")
+		if err != nil {
+			return err
 		}
-		type readRes struct {
-			data []byte
-			err  error
-		}
-		ch := make(chan readRes, 1)
-		go func() {
-			data, err := io.ReadAll(stdin)
-			ch <- readRes{data: data, err: err}
-		}()
-		select {
-		case res := <-ch:
-			if res.err != nil {
-				return fmt.Errorf("read stdin: %w", res.err)
-			}
-			body = string(res.data)
-		case <-ctx.Done():
-			return fmt.Errorf("read stdin: %w", ctx.Err())
-		}
+		body = string(data)
 	} else {
 		body = strings.Join(positional[1:], " ")
 	}
@@ -325,6 +349,106 @@ or "-". Do not post "response"; end your turn with your final summary instead.
 		_, _ = fmt.Fprintln(stdout, id)
 	}
 	return nil
+}
+
+func runWorkerPlan(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	const planUsage = `Usage: foregent worker plan (--done|--in-progress|--pending|--canceled <step>)... | -
+
+Updates the Linear AgentSession plan checklist using FOREGENT_LINEAR_SESSION_ID
+and LINEAR_API_TOKEN (optional LINEAR_API_URL). Repeatable flags preserve step
+order (--completed is an alias for --done). When no flags are given, reads a
+JSON array of {"content","status"} entries (or {"entries":[...]}) from stdin.
+`
+	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var entries []linear.PlanEntry
+	addStep := func(status string) func(string) error {
+		return func(content string) error {
+			entries = append(entries, linear.PlanEntry{Content: content, Status: status})
+			return nil
+		}
+	}
+	fs.Func("done", "add completed step", addStep(linear.PlanStatusCompleted))
+	fs.Func("completed", "alias for --done", addStep(linear.PlanStatusCompleted))
+	fs.Func("in-progress", "add inProgress step", addStep(linear.PlanStatusInProgress))
+	fs.Func("pending", "add pending step", addStep(linear.PlanStatusPending))
+	fs.Func("canceled", "add canceled step", addStep(linear.PlanStatusCanceled))
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			_, _ = io.WriteString(stdout, planUsage)
+			return nil
+		}
+		_, _ = io.WriteString(stderr, planUsage)
+		return err
+	}
+
+	if len(entries) > 0 && fs.NArg() > 0 {
+		return fmt.Errorf("cannot mix plan step flags with positional arguments")
+	}
+
+	if len(entries) == 0 {
+		pos := fs.Args()
+		if len(pos) > 1 || (len(pos) == 1 && pos[0] != "-") {
+			return fmt.Errorf("unexpected positional arguments (pass step flags or pipe JSON via stdin / '-')")
+		}
+	}
+
+	sessionID, apiToken, err := linearSessionEnv()
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	if len(entries) == 0 {
+		data, err := readStdin(ctx, stdin, fs.NArg() == 0, "plan entries required (pass step flags or pipe JSON on stdin)")
+		if err != nil {
+			return err
+		}
+		entries, err = parsePlanJSON(data)
+		if err != nil {
+			return err
+		}
+	}
+
+	return linear.UpdateAgentSessionPlan(ctx, strings.TrimSpace(os.Getenv("LINEAR_API_URL")), apiToken, sessionID, entries, nil)
+}
+
+func parsePlanJSON(data []byte) ([]linear.PlanEntry, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("plan JSON input is empty")
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+
+	var entries []linear.PlanEntry
+	switch trimmed[0] {
+	case '[':
+		if err := dec.Decode(&entries); err != nil {
+			return nil, fmt.Errorf("parse plan JSON: %w", err)
+		}
+	case '{':
+		var wrapper struct {
+			Entries []linear.PlanEntry `json:"entries"`
+		}
+		if err := dec.Decode(&wrapper); err != nil {
+			return nil, fmt.Errorf("parse plan JSON: %w", err)
+		}
+		entries = wrapper.Entries
+	default:
+		return nil, fmt.Errorf("parse plan JSON: expected JSON array or {\"entries\": [...]}")
+	}
+
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("parse plan JSON: unexpected trailing data")
+	}
+	return entries, nil
 }
 
 func loadGitHubAppAuth() (*github.AppAuth, error) {
