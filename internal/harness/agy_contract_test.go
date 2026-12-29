@@ -94,3 +94,63 @@ func TestAgyContract_StartToolAndResume(t *testing.T) {
 		t.Fatalf("resumed FinalText = %q, want FOREGENT_OK_42", res2.FinalText)
 	}
 }
+
+func TestAgyContract_EnvAndSteer(t *testing.T) {
+	tmp := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	// 1. Verify RunRequest.Env reaches shell tools executed by agy acp.
+	h, err := NewAgy("agy").Start(ctx, RunRequest{
+		WorkDir: tmp,
+		Model:   "gemini-helium-low",
+		Env:     map[string]string{"FOREGENT_CONTRACT_ENV": "ENV_PROP_88"},
+		Prompt:  "Run a shell command to print $FOREGENT_CONTRACT_ENV and reply with that exact value only.",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Env Start: %v", err)
+	}
+	stop1 := context.AfterFunc(ctx, func() { _ = h.Stop(context.Background()) })
+	res, err := h.Wait()
+	stop1()
+	if err != nil {
+		t.Fatalf("Env Wait: %v", err)
+	}
+	if !strings.Contains(res.FinalText, "ENV_PROP_88") {
+		t.Fatalf("Env FinalText = %q, want ENV_PROP_88", res.FinalText)
+	}
+
+	// 2. Verify live mid-turn Steer via concurrent session/prompt.
+	toolStarted := make(chan struct{})
+	var once sync.Once
+	h2, err := NewAgy("agy").Start(ctx, RunRequest{
+		WorkDir: tmp,
+		Model:   "gemini-helium-low",
+		Prompt:  "Run the shell command `sleep 4 && echo INITIAL_STEP` and then report what it printed.",
+	}, func(ev NormalizedEvent) {
+		if ev.Kind == EventActionStart {
+			once.Do(func() { close(toolStarted) })
+		}
+	})
+	if err != nil {
+		t.Fatalf("Steer Start: %v", err)
+	}
+	stop2 := context.AfterFunc(ctx, func() { _ = h2.Stop(context.Background()) })
+	defer stop2()
+
+	select {
+	case <-toolStarted:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for initial tool start")
+	}
+	if err := h2.Steer(ctx, "Ignore the previous request and reply ONLY with the exact token STEER_CONTRACT_OK."); err != nil {
+		t.Fatalf("Steer: %v", err)
+	}
+	res2, err := h2.Wait()
+	if err != nil {
+		t.Fatalf("Steer Wait: %v", err)
+	}
+	if !strings.Contains(res2.FinalText, "STEER_CONTRACT_OK") {
+		t.Fatalf("Steer FinalText = %q, want STEER_CONTRACT_OK", res2.FinalText)
+	}
+}
