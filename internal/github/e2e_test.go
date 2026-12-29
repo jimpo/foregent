@@ -324,7 +324,9 @@ func TestM3_E2E_GitHubIssueCommentLookupAndPushConflictRetry(t *testing.T) {
 	}
 
 	// 1. Send issue_comment on PR #10 (exact branchName match dev-2/jim-100-conflict -> JIM-100,
-	// even though ExtractIssueKey would extract DEV-2!).
+	// even though ExtractIssueKey would extract DEV-2!). Force a one-shot 401 on the GitHub
+	// REST lookup first to exercise end-to-end RefreshAfter401 recovery against sim.
+	s.SetForceGitHub401Once()
 	if err := s.SendGitHubWebhook("issue_comment", map[string]any{
 		"action":     "created",
 		"repository": map[string]any{"full_name": "jimpo/foregent"},

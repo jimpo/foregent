@@ -2,10 +2,12 @@ package worker
 
 import (
 	"context"
+	"encoding/base64"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jimpo/foregent/internal/protocol"
@@ -93,9 +95,23 @@ func TestGitManagerLifecycleAndFailedSetupRecovery(t *testing.T) {
 	if _, err := os.Stat(wt); !os.IsNotExist(err) {
 		t.Fatal("expected worktree directory to be removed")
 	}
-	// Recreating on the preserved local branch succeeds.
-	if _, _, err := gm.EnsureWorktree(context.Background(), specOK, "JIM-1", "jim-1-feat", "main", false, "", ""); err != nil {
+	// Recreating on the preserved local branch succeeds and injects per-Turn GitHub auth into setup_cmd.
+	t.Setenv("GIT_CONFIG_COUNT", "")
+	const ghTok = "ghs_setup_hook_tok"
+	specWithToken := specOK
+	specWithToken.SetupCmd = `test "$GITHUB_TOKEN" = "ghs_setup_hook_tok" && test "$GIT_TERMINAL_PROMPT" = "0" && printf "%s|%s|%s" "$GIT_CONFIG_COUNT" "$GIT_CONFIG_KEY_0" "$GIT_CONFIG_VALUE_0" > .setup-env`
+	wt3, _, err := gm.EnsureWorktree(context.Background(), specWithToken, "JIM-1", "jim-1-feat", "main", false, ghTok, "")
+	if err != nil {
 		t.Fatalf("re-create worktree on preserved branch failed: %v", err)
+	}
+	gotEnv, err := os.ReadFile(filepath.Join(wt3, ".setup-env"))
+	if err != nil {
+		t.Fatalf("read .setup-env: %v", err)
+	}
+	wantHeader := "AUTHORIZATION: basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+ghTok))
+	wantEnv := "1|http.https://github.com/.extraHeader|" + wantHeader
+	if strings.TrimSpace(string(gotEnv)) != wantEnv {
+		t.Fatalf("setup_cmd git auth env = %q, want %q", string(gotEnv), wantEnv)
 	}
 }
 

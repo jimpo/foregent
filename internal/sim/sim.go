@@ -185,15 +185,6 @@ func (s *Sim) SetForce401Once() {
 	s.mu.Unlock()
 }
 
-// AddGitHubInstallation registers or updates a GitHub App installation ID for owner.
-func (s *Sim) AddGitHubInstallation(owner string, id int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if owner = strings.ToLower(strings.TrimSpace(owner)); owner != "" && id > 0 {
-		s.ghInstallations[owner] = id
-	}
-}
-
 // SetForceGitHub401Once causes the next GitHub REST or GraphQL call to return 401
 // so GitHub App installation token refresh can be tested.
 func (s *Sim) SetForceGitHub401Once() {

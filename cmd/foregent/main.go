@@ -99,6 +99,8 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 		}
 		botLogin = botID.Login
 		logger.Info("github app authenticated", "bot_login", botID.Login, "git_email", botID.GitAuthorEmail)
+	} else {
+		logger.Warn("GitHub App auth not configured; Workers will not receive GitHub credentials")
 	}
 
 	coordOpts := coordinator.Options{

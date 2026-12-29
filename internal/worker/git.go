@@ -199,7 +199,15 @@ func (g *GitManager) EnsureWorktree(
 	unlock()
 
 	if strings.TrimSpace(spec.SetupCmd) != "" {
-		if err := g.runHook(ctx, wtDir, spec.SetupCmd, g.SetupTimeout); err != nil {
+		var hookEnv map[string]string
+		if ghToken != "" {
+			hookEnv = map[string]string{
+				"GITHUB_TOKEN":        ghToken,
+				"GIT_TERMINAL_PROMPT": "0",
+			}
+			appendGitHubAuthConfig(hookEnv, ghToken)
+		}
+		if err := g.runHook(ctx, wtDir, spec.SetupCmd, g.SetupTimeout, hookEnv); err != nil {
 			if relock, lockErr := g.acquireRepoLock(context.Background(), spec.GitHub); lockErr == nil {
 				removeFreshLocked()
 				relock()
@@ -218,7 +226,7 @@ func (g *GitManager) CleanupWorktree(ctx context.Context, repoGitHub, issueKey, 
 	wtDir := g.WorktreeDir(repoGitHub, issueKey)
 
 	if _, err := os.Stat(wtDir); err == nil && strings.TrimSpace(teardownCmd) != "" {
-		_ = g.runHook(ctx, wtDir, teardownCmd, g.TeardownTimeout)
+		_ = g.runHook(ctx, wtDir, teardownCmd, g.TeardownTimeout, nil)
 	}
 
 	unlock, err := g.acquireRepoLock(ctx, repoGitHub)
@@ -349,7 +357,7 @@ func (g *GitManager) applyDotfilesLocked(ctx context.Context, mainDir, wtDir str
 	return nil
 }
 
-func (g *GitManager) runHook(ctx context.Context, dir, script string, timeout time.Duration) error {
+func (g *GitManager) runHook(ctx context.Context, dir, script string, timeout time.Duration, envOverrides map[string]string) error {
 	if timeout <= 0 {
 		timeout = defaultSetupTimeout
 	}
@@ -358,7 +366,7 @@ func (g *GitManager) runHook(ctx context.Context, dir, script string, timeout ti
 
 	cmd := exec.CommandContext(hookCtx, "sh", "-c", script)
 	cmd.Dir = dir
-	cmd.Env = harness.MergeEnv(nil)
+	cmd.Env = harness.MergeEnv(envOverrides)
 	harness.ConfigureProcessGroup(cmd)
 	var out bytes.Buffer
 	cmd.Stdout = &out

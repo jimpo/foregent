@@ -192,7 +192,7 @@ Managed entirely by the Worker under `<work_root>` (protected by a per-Repo-clon
    - Point `<mainRepo>/.dotfiles` at the clone root (or `<clone>/<path>` when a shared dotfiles repo holds per-Repo subdirectories).
    - Run `dotlink apply --current <worktree>`.
    - **Fail loud & clean:** Any failure cloning the overlay or running `dotlink apply` removes a freshly created Worktree (so the next Turn retries setup), aborts Turn startup, and reports a Linear `error` activity.
-4. **Lifecycle hooks (Coordinator TOML only):** Run optional `setup_cmd` (with a timeout) once on fresh Worktree creation (immediately after `dotlink apply`), removing the fresh Worktree and reporting a Linear `error` activity on failure. Run optional `teardown_cmd` (with a timeout) before `git worktree remove --force` on `cleanup_issue` (leaving the local branch intact to preserve unpushed commits). The Worker refuses `cleanup_issue` while a Harness process is alive in that Worktree. Arbitrary in-repo setup scripts are never auto-executed.
+4. **Lifecycle hooks (Coordinator TOML only):** Run optional `setup_cmd` (with a timeout and the per-Turn `GITHUB_TOKEN` + `GIT_CONFIG_*` auth overrides) once on fresh Worktree creation (immediately after `dotlink apply`), removing the fresh Worktree and reporting a Linear `error` activity on failure. Run optional `teardown_cmd` (with a timeout, without GitHub credentials) before `git worktree remove --force` on `cleanup_issue` (leaving the local branch intact to preserve unpushed commits). The Worker refuses `cleanup_issue` while a Harness process is alive in that Worktree. Arbitrary in-repo setup scripts are never auto-executed.
 
 ---
 
