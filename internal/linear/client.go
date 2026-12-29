@@ -462,6 +462,104 @@ mutation UpdateIssueState($id: String!, $stateId: String!) {
 	return nil
 }
 
+// AgentSessionStatus returns the current Linear status for an AgentSession
+// (e.g. "active", "awaitingInput", "complete", "error").
+func (c *Client) AgentSessionStatus(ctx context.Context, sessionID string) (string, error) {
+	var resp struct {
+		AgentSession *struct {
+			Status string `json:"status"`
+		} `json:"agentSession"`
+	}
+	err := c.GraphQL(ctx, `
+query AgentSessionStatus($id: String!) {
+  agentSession(id: $id) { status }
+}`, map[string]any{"id": sessionID}, &resp)
+	if err != nil {
+		return "", err
+	}
+	if resp.AgentSession == nil {
+		return "", nil
+	}
+	return resp.AgentSession.Status, nil
+}
+
+const createAgentActivityMutation = `
+mutation CreateAgentActivity($input: AgentActivityCreateInput!) {
+  agentActivityCreate(input: $input) {
+    success
+    agentActivity { id }
+  }
+}`
+
+// PostAgentActivity posts a single AgentActivity using a verbatim Authorization
+// header value (e.g. "Bearer <oauth_token>" or a raw Linear API key), matching
+// linearis behavior for worker-side subprocess calls.
+func PostAgentActivity(ctx context.Context, apiURL, authHeader string, in ActivityInput, httpClient *http.Client) (string, error) {
+	if apiURL == "" {
+		apiURL = DefaultAPIURL
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
+	payload, err := json.Marshal(map[string]any{
+		"query":     createAgentActivityMutation,
+		"variables": map[string]any{"input": in},
+	})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(apiURL, "/")+"/graphql", bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", authHeader)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("post linear graphql: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return "", fmt.Errorf("read linear graphql body: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", &HTTPError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(body))}
+	}
+	var env struct {
+		Data struct {
+			AgentActivityCreate struct {
+				Success       bool `json:"success"`
+				AgentActivity *struct {
+					ID string `json:"id"`
+				} `json:"agentActivity"`
+			} `json:"agentActivityCreate"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return "", fmt.Errorf("decode linear graphql response: %w", err)
+	}
+	if len(env.Errors) > 0 {
+		msgs := make([]string, len(env.Errors))
+		for i, e := range env.Errors {
+			msgs[i] = e.Message
+		}
+		return "", fmt.Errorf("linear graphql error: %s", strings.Join(msgs, "; "))
+	}
+	if !env.Data.AgentActivityCreate.Success {
+		return "", fmt.Errorf("agentActivityCreate returned success=false")
+	}
+	if env.Data.AgentActivityCreate.AgentActivity != nil {
+		return env.Data.AgentActivityCreate.AgentActivity.ID, nil
+	}
+	return "", nil
+}
+
 // CreateAgentActivity posts a single AgentActivity to Linear.
 func (c *Client) CreateAgentActivity(ctx context.Context, in ActivityInput) (string, error) {
 	var resp struct {
@@ -472,13 +570,7 @@ func (c *Client) CreateAgentActivity(ctx context.Context, in ActivityInput) (str
 			} `json:"agentActivity"`
 		} `json:"agentActivityCreate"`
 	}
-	err := c.GraphQL(ctx, `
-mutation CreateAgentActivity($input: AgentActivityCreateInput!) {
-  agentActivityCreate(input: $input) {
-    success
-    agentActivity { id }
-  }
-}`, map[string]any{"input": in}, &resp)
+	err := c.GraphQL(ctx, createAgentActivityMutation, map[string]any{"input": in}, &resp)
 	if err != nil {
 		return "", err
 	}

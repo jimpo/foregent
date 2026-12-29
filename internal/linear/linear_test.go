@@ -171,3 +171,37 @@ func TestIsRetryableLinearRateLimit(t *testing.T) {
 		t.Fatal("expected plain HTTP 400 to be non-retryable")
 	}
 }
+
+func TestClientAgentSessionStatus(t *testing.T) {
+	statuses := map[string]any{
+		"s-await": map[string]any{"status": "awaitingInput"},
+		"s-act":   map[string]any{"status": "active"},
+		"s-nil":   nil,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "expires_in": 3600})
+			return
+		}
+		var req struct {
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		id, _ := req.Variables["id"].(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"agentSession": statuses[id]},
+		})
+	}))
+	defer srv.Close()
+
+	tp := NewTokenProvider(srv.URL, "cid", "csec", srv.Client())
+	c := NewClient(srv.URL, tp, srv.Client())
+	ctx := context.Background()
+
+	for id, want := range map[string]string{"s-await": "awaitingInput", "s-act": "active", "s-nil": ""} {
+		got, err := c.AgentSessionStatus(ctx, id)
+		if err != nil || got != want {
+			t.Fatalf("AgentSessionStatus(%q) = (%q, %v), want (%q, nil)", id, got, err, want)
+		}
+	}
+}

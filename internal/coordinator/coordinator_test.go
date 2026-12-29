@@ -1,10 +1,12 @@
 package coordinator_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -275,12 +277,21 @@ func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
 		t.Fatalf("expected In Progress after delegation, got %+v", updated.State)
 	}
 
-	// Verify 1-behind text buffering & ephemeral->final tool actions.
+	// Verify raw Harness thought/action events are NOT mirrored to Linear;
+	// only Coordinator lifecycle thoughts and the final response appear.
 	var types []string
 	var finalResp string
 	for _, a := range acts {
 		tp, _ := a.Content["type"].(string)
 		types = append(types, tp)
+		if tp == "action" {
+			t.Fatalf("unexpected raw action activity posted to Linear: %+v", a)
+		}
+		if tp == "thought" {
+			if body, _ := a.Content["body"].(string); body == "Looking at README.md" {
+				t.Fatalf("unexpected raw Harness thought posted to Linear: %+v", a)
+			}
+		}
 		if tp == "response" {
 			finalResp, _ = a.Content["body"].(string)
 		}
@@ -288,10 +299,8 @@ func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
 	if finalResp != "All done!" {
 		t.Fatalf("final response = %q, want 'All done!' (activities=%+v)", finalResp, acts)
 	}
-	// Must contain thought ("Looking at README.md"), action (ephemeral), action (final), response.
-	joined := strings.Join(types, ",")
-	if !strings.Contains(joined, "thought,action,action,response") {
-		t.Fatalf("unexpected activity sequence: %s", joined)
+	if len(types) == 0 || types[len(types)-1] != "response" {
+		t.Fatalf("unexpected activity sequence: %s", strings.Join(types, ","))
 	}
 
 	mu.Lock()
@@ -302,11 +311,104 @@ func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
 	if seenEnv["FOREGENT_LINEAR_USER_ID"] != env.sim.AppUserID {
 		t.Fatalf("expected FOREGENT_LINEAR_USER_ID=%q, got %q", env.sim.AppUserID, seenEnv["FOREGENT_LINEAR_USER_ID"])
 	}
-	if !strings.Contains(seenPrompt, "JIM-10") || !strings.Contains(seenPrompt, "FOREGENT.md") {
+	if seenEnv["FOREGENT_LINEAR_SESSION_ID"] != sessID {
+		t.Fatalf("expected FOREGENT_LINEAR_SESSION_ID=%q, got %q", sessID, seenEnv["FOREGENT_LINEAR_SESSION_ID"])
+	}
+	if !strings.Contains(seenPrompt, "JIM-10") || !strings.Contains(seenPrompt, "FOREGENT.md") || !strings.Contains(seenPrompt, "foregent worker activity") {
 		t.Fatalf("prompt missing expected sections: %s", seenPrompt)
 	}
 	if _, err := os.Stat(filepath.Join(seenWorkDir, "README.md")); err != nil {
 		t.Fatalf("worktree missing README.md: %v", err)
+	}
+}
+
+func TestE2E_ElicitationNotClobberedOnTurnDone(t *testing.T) {
+	var env *e2eEnv
+	var turnCount int
+	var mu sync.Mutex
+	fh := &fakeHarness{
+		name: "agy",
+		run: func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) *fakeHandle {
+			mu.Lock()
+			turnCount++
+			n := turnCount
+			mu.Unlock()
+			return &fakeHandle{
+				waitFn: func() (harness.RunResult, error) {
+					if n == 2 {
+						return harness.RunResult{HarnessSessionID: "t-elicit", FinalText: "Applied option A."}, nil
+					}
+					// Simulate the lead agent calling `foregent worker activity elicitation` directly.
+					payload, _ := json.Marshal(map[string]any{
+						"query": `mutation CreateAgentActivity($input: AgentActivityCreateInput!) { agentActivityCreate(input: $input) { success agentActivity { id } } }`,
+						"variables": map[string]any{
+							"input": map[string]any{
+								"agentSessionId": req.Env["FOREGENT_LINEAR_SESSION_ID"],
+								"content":        map[string]any{"type": "elicitation", "body": "Which option should I pick?"},
+							},
+						},
+					})
+					httpReq, err := http.NewRequest(http.MethodPost, env.sim.URL()+"/graphql", bytes.NewReader(payload))
+					if err != nil {
+						return harness.RunResult{}, err
+					}
+					httpReq.Header.Set("Authorization", req.Env["LINEAR_API_TOKEN"])
+					httpReq.Header.Set("Content-Type", "application/json")
+					resp, err := http.DefaultClient.Do(httpReq)
+					if err != nil {
+						return harness.RunResult{}, err
+					}
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusOK {
+						t.Errorf("direct elicitation HTTP status = %d", resp.StatusCode)
+					}
+					return harness.RunResult{HarnessSessionID: "t-elicit", FinalText: "Waiting for your answer."}, nil
+				},
+			}
+		},
+	}
+
+	env = setupE2E(t, singleRepoTOML, 2, fh)
+	iss := env.sim.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-11", Title: "Needs clarification"})
+	sessID, err := env.sim.DelegateIssue(iss.Identifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// Wait deterministically for turn_done's AgentSessionStatus check to run.
+	if _, err := env.sim.WaitForStatusCheck(ctx, sessID, 1); err != nil {
+		t.Fatalf("expected AgentSessionStatus check on turn_done: %v", err)
+	}
+	acts := env.sim.Activities(sessID)
+	sawElicit := false
+	for _, a := range acts {
+		if a.Content["type"] == "elicitation" {
+			sawElicit = true
+		}
+		if a.Content["type"] == "response" {
+			t.Fatalf("expected turn_done not to clobber elicitation with response, got activities=%+v", acts)
+		}
+	}
+	if !sawElicit {
+		t.Fatalf("expected elicitation activity before turn_done check, got %+v", acts)
+	}
+
+	// Follow-up human reply transitions status back to active; turn 2 MUST post response.
+	if err := env.sim.PromptSession(sessID, "Pick option A"); err != nil {
+		t.Fatal(err)
+	}
+	acts, err = env.sim.WaitForActivity(ctx, sessID, func(list []sim.RecordedActivity) bool {
+		for _, a := range list {
+			if a.Content["type"] == "response" && a.Content["body"] == "Applied option A." {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		t.Fatalf("expected turn 2 response after reply to elicitation: %v (acts=%+v)", err, acts)
 	}
 }
 
