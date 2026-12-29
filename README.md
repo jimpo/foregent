@@ -20,10 +20,12 @@ go build -o bin/foregent ./cmd/foregent
 export LINEAR_CLIENT_ID=...
 export LINEAR_CLIENT_SECRET=...
 export LINEAR_WEBHOOK_SECRET=...
-export GITHUB_WEBHOOK_SECRET=...   # requires github_bot_username in config.toml
-export GITHUB_TOKEN=...            # read-only token for PR & GraphQL mergeability checks
-export WORKER_TOKENS=...           # comma-separated static Bearer tokens (required)
-export STATUS_TOKEN=...            # optional Bearer token for GET /api/status
+export GITHUB_APP_ID=...               # GitHub App numeric ID (required when GITHUB_WEBHOOK_SECRET is set)
+export GITHUB_APP_PRIVATE_KEY_FILE=... # path to App .pem file (or set GITHUB_APP_PRIVATE_KEY PEM contents)
+export GITHUB_WEBHOOK_SECRET=...       # optional inbound GitHub webhook HMAC secret
+# export GITHUB_INSTALLATION_ID=...    # optional override; otherwise auto-discovered per repo owner
+export WORKER_TOKENS=...               # comma-separated static Bearer tokens (required)
+export STATUS_TOKEN=...                # optional Bearer token for GET /api/status
 
 ./bin/foregent coordinator --config deploy/config.example.toml --listen :8080
 ```
@@ -32,7 +34,7 @@ export STATUS_TOKEN=...            # optional Bearer token for GET /api/status
 
 ```bash
 export FOREGENT_WORKER_TOKEN=...   # scrubbed from env before spawning Harnesses
-export GITHUB_TOKEN=...            # agentic GitHub bot token (read/write)
+# GitHub installation tokens and git author identity are injected per-Turn by the Coordinator.
 
 ./bin/foregent worker \
   --coordinator wss://foregent.example.com/ws/worker \

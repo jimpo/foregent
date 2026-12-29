@@ -78,13 +78,13 @@ type CreateIssueOpts struct {
 // Sim is a wire-level fake Linear (and GitHub) HTTP server that speaks real
 // OAuth, GraphQL, and HMAC-signed webhook protocols against an unmodified Coordinator.
 type Sim struct {
-	LinearWebhookSecret   string
-	GitHubWebhookSecret   string
-	AppUserID             string
-	CoordinatorURL        string
-	GitHubAppID           string
-	GitHubAppSlug         string
-	GitHubBotUserID       int64
+	LinearWebhookSecret    string
+	GitHubWebhookSecret    string
+	AppUserID              string
+	CoordinatorURL         string
+	GitHubAppID            string
+	GitHubAppSlug          string
+	GitHubBotUserID        int64
 	GitHubAppPrivateKeyPEM string
 
 	server *httptest.Server

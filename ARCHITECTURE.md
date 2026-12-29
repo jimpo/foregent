@@ -19,14 +19,14 @@ Foregent V3 distills practical lessons from running Foregent V2 alongside altern
 
 ## 2. Design Principles
 
-1. **The Worker host or container is the security boundary.** Harnesses run unattended with full local tool permissions inside the Worker (no per-harness sandboxing). Long-lived Coordinator secrets (`LINEAR_CLIENT_SECRET`, webhook HMAC secrets, `WORKER_TOKENS`) never leave the Coordinator; Workers hold `GITHUB_TOKEN` (the agentic GitHub bot account) and receive per-Turn `LINEAR_API_TOKEN` (`Bearer <app_token>`).
+1. **The Worker host or container is the security boundary.** Harnesses run unattended with full local tool permissions inside the Worker (no per-harness sandboxing). Long-lived Coordinator secrets (`LINEAR_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`, webhook HMAC secrets, `WORKER_TOKENS`) never leave the Coordinator; Workers receive short-lived per-Turn `LINEAR_API_TOKEN` (`Bearer <app_token>`) and `GITHUB_TOKEN` (GitHub App installation token with 45–60 min runway) plus auto-discovered bot git author identity.
 2. **Stateless Coordinator, Linear as source of truth** ([ADR-0001](docs/adr/0001-stateless-coordinator.md)). The Coordinator has no database. Linear holds Issue, `AgentSession`, and activity truth; Workers hold local Worktrees and Harness Threads and announce them on WebSocket connect.
 3. **Git Worktrees over GitHub Repos** ([ADR-0002](docs/adr/0002-git-worktrees-over-jj.md)). Every configured Repo is hosted on GitHub. Workers isolate Issues in `git worktree` checkouts and enforce linear, rebase-based history by convention.
 4. **CLIs over MCP servers** ([ADR-0003](docs/adr/0003-clis-over-mcp.md)). Agents use `gh` and `linearis` on `PATH` instead of Linear, GitHub, or Foregent MCP servers—avoiding token bloat and per-harness MCP config drift.
 5. **Programmatic Harnesses over TUI multiplexing** ([ADR-0004](docs/adr/0004-programmatic-harnesses-over-herdr.md)). All four Harnesses are driven through their native streaming JSON/RPC protocols, enabling live Linear `AgentActivity` timelines, mid-Turn steering, clean `stop` interruption, and turn-based exit-and-resume.
 6. **Hub-and-spoke communication.** The Coordinator and Linear are the hubs; Workers are spokes. A Harness may spawn internal subagents freely inside its Worktree, while cross-Issue or cross-Repo work decomposes into Linear sub-issues routed back through Linear and the Coordinator.
 7. **Layered configuration-as-code.**
-   - *Machine/container provisioning* (Nix Home Manager today; container images on K8s later): installs `foregent`, `git`, `gh`, `linearis`, `dotlink`, `sccache`, toolchains, Harnesses, shared skills (`gh`, `linearis`), git bot identity, and Worker credentials.
+   - *Machine/container provisioning* (Nix Home Manager today; container images on K8s later): installs `foregent`, `git`, `gh`, `linearis`, `dotlink`, `sccache`, toolchains, Harnesses, shared skills (`gh`, `linearis`), and Worker credentials.
    - *Coordinator TOML config* (Git / K8s ConfigMap): Repo catalog, routing rules, `Merge Policy`, default Harness/Model, `Dotfiles Overlay` sources, `setup_cmd`/`teardown_cmd`, and `worker_tags`.
    - *Per-Repo overlays (`dotlink` + `FOREGENT.md`)*: read-only per-Repo rules, `.agents/rules`, and skills symlinked into every Worktree automatically.
 
@@ -41,7 +41,7 @@ Foregent V3 distills practical lessons from running Foregent V2 alongside altern
 ┌──────────────────────────────────────────────────────────┐
 │  foregent coordinator (Kubernetes Deployment, stateless) │
 │  • POST /webhooks/linear, POST /webhooks/github          │
-│  • Linear OAuth client_credentials token cache           │
+│  • Linear OAuth & GitHub App installation token caches   │
 │  • Repo/Harness routing & Linear select elicitations     │
 │  • Per-Issue 5s debounce, Worktree lock & wake-first Q   │
 │  • Normalized event → Linear AgentActivity streamer      │
@@ -77,7 +77,7 @@ Foregent V3 distills practical lessons from running Foregent V2 alongside altern
 | Owner | Holds | Durability |
 |---|---|---|
 | **Linear** | Issue truth, workflow state, `issue.parent`, `AgentSession`s, full `AgentActivity` history | Authoritative external persistence |
-| **Coordinator** | Connected Workers, active/queued Turns, per-Issue debounce timers, in-memory `client_credentials` token cache, Issue→Worker affinity map | In-memory only (rebuilt from Worker `register` handshakes) |
+| **Coordinator** | Connected Workers, active/queued Turns, per-Issue debounce timers, in-memory Linear OAuth & GitHub App token caches, Issue→Worker affinity map | In-memory only (rebuilt from Worker `register` handshakes) |
 | **Worker** | Cloned Repos, read-only Dotfiles Overlays, per-Issue Worktrees, Harness Thread files, `<work_root>/sessions.json`, `<work_root>/logs/<issue>/<turn>.jsonl`, unacknowledged Turn frames | Local disk |
 
 ### 4.3 Restarts & Disconnects
@@ -151,9 +151,10 @@ The Worker performs 1-behind buffering of assistant `text` (emitting prior `text
 ### 5.4 GitHub Inbound Webhooks
 
 - **Verification (`POST /webhooks/github`):** Verify `X-Hub-Signature-256` against `GITHUB_WEBHOOK_SECRET` (HMAC-SHA256 over raw bytes). Answer `401` on bad signature, `503` if secret unset, `400` on invalid JSON, `200` on all accepted or ignored deliveries.
-- **PR → Issue matching:** Require the PR's head repository (`pull_request.head.repo.full_name`, or `workflow_run.head_repository.full_name`) to match the configured Repo (never accept fork PRs). Match the Issue's stored `branchName` exactly first; otherwise, use only the first Linear Issue key in the PR's head branch name (scoped to tracked Issues in that Repo, so a branch like `jim/jim-100-follow-up-to-jim-42` never wakes `JIM-42`). For `issue_comment` (whose payload omits the head branch and head repo), perform one read-only `GET /repos/{owner}/{name}/pulls/{number}` using the Coordinator's read-only `GITHUB_TOKEN` (only after passing cheap filters: `issue.pull_request` present and sender allowed) and verify `head.repo.full_name` matches the configured Repo.
+- **GitHub App authentication:** The Coordinator holds `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` (or `GITHUB_APP_PRIVATE_KEY_FILE`), mints short-lived RS256 App JWTs, auto-discovers the App's bot identity (`<slug>[bot]` and `<user_id>+<slug>[bot]@users.noreply.github.com`) at startup via `GET /app` and `GET /users/<slug>[bot]`, and caches per-owner installation tokens (`POST /app/installations/{id}/access_tokens`, auto-discovered via `GET /app/installations` or pinned with `GITHUB_INSTALLATION_ID`). Installation tokens are refreshed proactively whenever `< 45m` remains (so every Turn gets 45–60 min of runway) and on HTTP 401.
+- **PR → Issue matching:** Require the PR's head repository (`pull_request.head.repo.full_name`, or `workflow_run.head_repository.full_name`) to match the configured Repo (never accept fork PRs). Match the Issue's stored `branchName` exactly first; otherwise, use only the first Linear Issue key in the PR's head branch name (scoped to tracked Issues in that Repo, so a branch like `jim/jim-100-follow-up-to-jim-42` never wakes `JIM-42`). For `issue_comment` (whose payload omits the head branch and head repo), perform one read-only `GET /repos/{owner}/{name}/pulls/{number}` using the Repo owner's GitHub App installation token (only after passing cheap filters: `issue.pull_request` present and sender allowed) and verify `head.repo.full_name` matches the configured Repo.
 - **Trust boundary & loop prevention:**
-  - Always drop events authored by `github_bot_username`, **except** `workflow_run` (where GitHub attributes CI runs triggered by the bot's push to the bot).
+  - Always drop events authored by the GitHub App's auto-discovered bot login (`<slug>[bot]`), **except** `workflow_run` (where GitHub attributes CI runs triggered by the bot's push to the bot).
   - For PR reviews, inline review comments, conversation comments, review thread updates, and PR title/body edits, allow only repository collaborators (`author_association` in `OWNER`, `MEMBER`, `COLLABORATOR`) plus usernames explicitly listed in `allowed_github_bots` (global or per-Repo). Drop untrusted external accounts.
 - **Handled events (all 5-second debounced per Issue before waking the Primary Session):**
   - **PR feedback:** `pull_request_review` (submitted/edited/dismissed), `pull_request_review_comment` (created/edited), `pull_request_review_thread` (resolved/unresolved), `issue_comment` on PRs (created/edited).
@@ -180,7 +181,7 @@ Workers decompose large or multi-Repo work using `linearis` directly—no Forege
 
 Managed entirely by the Worker under `<work_root>` (protected by a per-Repo-clone mutex around `git fetch`, `git worktree`, and `.dotfiles` updates, and cancellable on `stop_turn`):
 
-1. **Main Repo cache (`<work_root>/repos/<owner>/<repo>`):** Clone on first use (using `GITHUB_TOKEN`), then `git fetch origin --prune` and `git worktree prune` before Worktree creation.
+1. **Main Repo cache (`<work_root>/repos/<owner>/<repo>`):** Clone on first use (using the per-Turn GitHub App installation token injected via `GIT_CONFIG_*`), then `git fetch origin --prune` and `git worktree prune` before Worktree creation.
 2. **Worktree creation (`<work_root>/worktrees/<owner>/<repo>/<ISSUE-KEY>`):**
    - Reuse the existing Worktree if already present on disk *and* its setup previously succeeded.
    - Otherwise, if the local branch `<branchName>` already exists (e.g., preserved across cleanup), check it out into the Worktree and attempt a fast-forward to `origin/<branchName>`.
@@ -208,7 +209,7 @@ All frames are JSON objects with a `type` discriminator:
 | Worker → Coordinator | `turn_done` | `linear_session_id`, `turn_id`, `seq`, `harness_session_id`, `status` (`completed` \| `interrupted` \| `failed`), `final_text?`, `error?` |
 | Worker → Coordinator | `steer_result` | `linear_session_id`, `turn_id`, `steer_id`, `accepted` |
 | Coordinator → Worker | `ack` | `turn_id`, `seq` |
-| Coordinator → Worker | `start_turn` | `linear_session_id`, `turn_id`, `issue_key`, `is_initial`, `delegated`, `prompt`, `repo_spec` (`name`, `github`, `default_branch`, `merge_policy`, `dotfiles?`, `setup_cmd?`, `teardown_cmd?`), `branch_name`, `base_branch`, `harness`, `model`, `resume_session_id?`, `env` (`LINEAR_API_TOKEN`, `FOREGENT_LINEAR_USER_ID`) |
+| Coordinator → Worker | `start_turn` | `linear_session_id`, `turn_id`, `issue_key`, `is_initial`, `delegated`, `prompt`, `repo_spec` (`name`, `github`, `default_branch`, `merge_policy`, `dotfiles?`, `setup_cmd?`, `teardown_cmd?`), `branch_name`, `base_branch`, `harness`, `model`, `resume_session_id?`, `env` (`LINEAR_API_TOKEN`, `FOREGENT_LINEAR_USER_ID`, `GITHUB_TOKEN`, `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`), `dotfiles_token?` |
 | Coordinator → Worker | `steer_turn` | `linear_session_id`, `turn_id`, `steer_id`, `message` |
 | Coordinator → Worker | `stop_turn` | `linear_session_id`, `turn_id` |
 | Coordinator → Worker | `cleanup_issue` | `issue_key`, `repo_github`, `teardown_cmd?` |
@@ -253,7 +254,7 @@ Each adapter is backed by an opt-in contract test (`//go:build contract`) agains
   2. `<repo_context>` — Repo name, GitHub slug, `default_branch`, `merge_policy`, `branch_name`, `base_branch`.
   3. `<linear_issue>` — pre-hydrated snapshot (identifier, team key, title, description, state, labels, URL, parent/children, recent threaded comments, attachment URLs, Linear workspace/team `guidance`, and trigger type: delegated vs. `@mention` + triggering comment).
 - **Follow-up / Wake prompts:** Minimal structured payload naming `Source` (Linear reply, GitHub PR review/comment, GitHub CI failure, `default_branch` conflict, sub-issue closed, or Issue edit), `Actor`, `Link`, and content.
-- **Turn environment:** Inherits Worker environment (`GITHUB_TOKEN`, `SCCACHE_DIR`, `RUSTC_WRAPPER`, git bot identity, Harness auth) plus per-Turn overrides from the Coordinator: `LINEAR_API_TOKEN="Bearer <app_token>"` (which `linearis` passes verbatim for GraphQL calls; signed attachment URLs are preferred for downloads because `linearis files download` prepends `Bearer `) and `FOREGENT_LINEAR_USER_ID` (the app's `viewer.id`).
+- **Turn environment:** Inherits Worker environment (`SCCACHE_DIR`, `RUSTC_WRAPPER`, Harness auth) plus per-Turn overrides from the Coordinator: `LINEAR_API_TOKEN="Bearer <app_token>"` (which `linearis` passes verbatim for GraphQL calls; signed attachment URLs are preferred for downloads because `linearis files download` prepends `Bearer `), `FOREGENT_LINEAR_USER_ID` (the app's `viewer.id`), `GITHUB_TOKEN` (per-owner GitHub App installation token with 45–60 min runway), and git commit identity (`GIT_AUTHOR_NAME`, `GIT_COMMITTER_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_EMAIL` set from the App's `<slug>[bot]` and `<user_id>+<slug>[bot]@users.noreply.github.com`). The Worker also appends a `GIT_CONFIG_*` `http.https://github.com/.extraHeader` entry for `GITHUB_TOKEN` so both `git push`/`git fetch` and `gh` authenticate automatically without host-level git credentials.
 
 ---
 
@@ -273,7 +274,6 @@ Loaded once at Coordinator startup (reload via K8s rollout / restart):
 
 ```toml
 default_harness = "agy"
-github_bot_username = "my-agent-bot" # required when GITHUB_WEBHOOK_SECRET is set
 allowed_github_bots = []
 debounce_seconds = 5
 
@@ -306,8 +306,8 @@ path = "foregent" # optional subdirectory within a shared dotfiles repo
 
 ### 8.3 Environment Variables
 
-- **Coordinator:** `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET`, `LINEAR_WEBHOOK_SECRET`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_TOKEN` (read-only PR/mergeability lookups), `WORKER_TOKENS` (static Bearer token(s) for Worker WebSocket auth), `STATUS_TOKEN` (optional Bearer token for `/api/status`), and optional `LINEAR_API_URL` / `GITHUB_API_URL` overrides for testing (`internal/sim`).
-- **Worker:** `FOREGENT_WORKER_TOKEN`, `GITHUB_TOKEN` (read/write for agentic GitHub bot), Harness credentials/logins, `SCCACHE_DIR` / `RUSTC_WRAPPER`, git author identity.
+- **Coordinator:** `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET`, `LINEAR_WEBHOOK_SECRET`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` (or `GITHUB_APP_PRIVATE_KEY_FILE`), optional `GITHUB_INSTALLATION_ID`, `GITHUB_WEBHOOK_SECRET`, `WORKER_TOKENS` (static Bearer token(s) for Worker WebSocket auth), `STATUS_TOKEN` (optional Bearer token for `/api/status`), and optional `LINEAR_API_URL` / `GITHUB_API_URL` overrides for testing (`internal/sim`).
+- **Worker:** `FOREGENT_WORKER_TOKEN`, Harness credentials/logins, `SCCACHE_DIR` / `RUSTC_WRAPPER` (GitHub installation tokens and git author identity arrive per-Turn from the Coordinator).
 
 ### 8.4 Worker Disk Layout
 

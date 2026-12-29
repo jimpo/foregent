@@ -14,7 +14,6 @@ metadata:
 data:
   config.toml: |
     default_harness = "agy"
-    github_bot_username = "my-agent-bot"
     allowed_github_bots = []
     debounce_seconds = 5
 

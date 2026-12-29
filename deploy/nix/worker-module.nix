@@ -88,9 +88,10 @@ in
       type = lib.types.str;
       example = "/run/secrets/foregent-worker.env";
       description = ''
-        Path to a systemd EnvironmentFile containing FOREGENT_WORKER_TOKEN,
-        GITHUB_TOKEN (bot account), and any Harness auth/cache env vars
-        (e.g. SCCACHE_DIR, RUSTC_WRAPPER).
+        Path to a systemd EnvironmentFile containing FOREGENT_WORKER_TOKEN
+        and any Harness auth/cache env vars (e.g. SCCACHE_DIR, RUSTC_WRAPPER).
+        GitHub App installation tokens and git bot author identity are injected
+        per-Turn by the Coordinator.
       '';
     };
 
