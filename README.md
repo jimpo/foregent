@@ -3,6 +3,7 @@
 Foregent is a minimal, code-configured, Linear-driven multi-agent coding system written in Go (`module github.com/jimpo/foregent`). A stateless **Coordinator** receives Linear and GitHub webhooks and dispatches work over outbound WebSockets to connected **Workers**, which manage isolated `git worktree` checkouts and drive CLI coding **Harnesses** (`agy`, `claude`, `codex`, `pi`) programmatically.
 
 - Architecture & protocol spec: [ARCHITECTURE.md](ARCHITECTURE.md)
+- Linear & GitHub App setup: [docs/SETUP.md](docs/SETUP.md)
 - Canonical domain terminology: [GLOSSARY.md](GLOSSARY.md)
 - Architectural decisions: [docs/adr/](docs/adr/)
 
