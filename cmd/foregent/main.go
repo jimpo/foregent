@@ -35,6 +35,15 @@ func main() {
 		err = runCoordinator(os.Args[2:], logger)
 	case "worker":
 		err = runWorker(os.Args[2:], logger)
+	case "status":
+		if err := runStatus(os.Args[2:], os.Stdout, os.Getenv, nil, time.Now); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
+			fmt.Fprintf(os.Stderr, "foregent status: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -53,6 +62,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
   foregent coordinator --config <path> [--listen :8080]
   foregent worker --coordinator <wss://...> [--work-root ~/.foregent] [--max-concurrent-runs 3] [--tags a,b] [--worker-id name]
+  foregent status [--coordinator <url>] [--token <bearer>] [-v|--verbose] [--json]
 `)
 }
 
