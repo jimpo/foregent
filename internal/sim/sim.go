@@ -94,14 +94,15 @@ type Sim struct {
 	ghTokenCount atomic.Int64
 	ghPubKey     *rsa.PublicKey
 
-	mu         sync.Mutex
-	validToken string
-	force401   bool
-	issues     map[string]*simIssue // keyed by identifier (e.g. JIM-1)
-	issuesByID map[string]*simIssue // keyed by UUID
-	sessions   map[string]*simSession
-	activities map[string][]RecordedActivity
-	notifyCh   chan struct{}
+	mu           sync.Mutex
+	validToken   string
+	force401     bool
+	issues       map[string]*simIssue // keyed by identifier (e.g. JIM-1)
+	issuesByID   map[string]*simIssue // keyed by UUID
+	sessions     map[string]*simSession
+	activities   map[string][]RecordedActivity
+	statusChecks map[string]int
+	notifyCh     chan struct{}
 
 	// GitHub simulation state (used in M3).
 	ghForce401      bool
@@ -155,6 +156,7 @@ func New(linearSecret, githubSecret string) *Sim {
 		issuesByID:             make(map[string]*simIssue),
 		sessions:               make(map[string]*simSession),
 		activities:             make(map[string][]RecordedActivity),
+		statusChecks:           make(map[string]int),
 		notifyCh:               make(chan struct{}),
 		ghInstallations: map[string]int64{
 			"jimpo": 101,
@@ -393,14 +395,28 @@ func (s *Sim) promptSession(sessionID, body, signal string) error {
 			"branchName":  iss.BranchName,
 		}
 	}
+	actID := fmt.Sprintf("act-%d", s.seq.Add(1))
+	actContent := map[string]any{"type": "prompt", "body": body}
 	act := map[string]any{
-		"id":      fmt.Sprintf("act-%d", s.seq.Add(1)),
-		"content": map[string]any{"type": "prompt", "body": body},
+		"id":      actID,
+		"content": actContent,
 		"user":    map[string]any{"id": "human-1", "name": "Jim"},
 	}
 	if signal != "" {
 		act["signal"] = signal
 	}
+	// Match Linear: a user prompt activity is recorded on the session before the
+	// webhook fires, transitioning status out of awaitingInput back to active.
+	s.mu.Lock()
+	s.activities[sessionID] = append(s.activities[sessionID], RecordedActivity{
+		ID:             actID,
+		AgentSessionID: sessionID,
+		Content:        actContent,
+		Signal:         signal,
+		Timestamp:      time.Now().UTC(),
+	})
+	s.notifyLocked()
+	s.mu.Unlock()
 	return s.SendLinearWebhook(map[string]any{
 		"type":             "AgentSessionEvent",
 		"action":           "prompted",
@@ -620,6 +636,25 @@ func (s *Sim) WaitForActivity(ctx context.Context, sessionID string, pred func([
 	}
 }
 
+// WaitForStatusCheck blocks until at least minCount AgentSessionStatus queries
+// have been served for sessionID (or ctx is canceled).
+func (s *Sim) WaitForStatusCheck(ctx context.Context, sessionID string, minCount int) (int, error) {
+	for {
+		s.mu.Lock()
+		count := s.statusChecks[sessionID]
+		ch := s.notifyCh
+		s.mu.Unlock()
+		if count >= minCount {
+			return count, nil
+		}
+		select {
+		case <-ctx.Done():
+			return count, ctx.Err()
+		case <-ch:
+		}
+	}
+}
+
 func (s *Sim) notifyLocked() {
 	close(s.notifyCh)
 	s.notifyCh = make(chan struct{})
@@ -824,6 +859,36 @@ func (s *Sim) handleGraphQL(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": map[string]any{"issueUpdate": map[string]any{"success": ok}},
+		})
+	case strings.Contains(body.Query, "AgentSessionStatus"):
+		id, _ := body.Variables["id"].(string)
+		s.mu.Lock()
+		_, exists := s.sessions[id]
+		status := "active"
+		if exists {
+			acts := s.activities[id]
+			if len(acts) > 0 {
+				switch acts[len(acts)-1].Content["type"] {
+				case "elicitation":
+					status = "awaitingInput"
+				case "response":
+					status = "complete"
+				case "error":
+					status = "error"
+				}
+			}
+			s.statusChecks[id]++
+			s.notifyLocked()
+		}
+		s.mu.Unlock()
+		if !exists {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"agentSession": nil},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"agentSession": map[string]any{"status": status}},
 		})
 	case strings.Contains(body.Query, "agentActivityCreate"):
 		rawIn, _ := json.Marshal(body.Variables["input"])

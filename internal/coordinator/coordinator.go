@@ -820,26 +820,11 @@ func (c *Coordinator) handleTurnEventLocked(workerID string, ev protocol.TurnEve
 	input.AgentSessionID = ev.LinearSessionID
 
 	switch ev.Kind {
-	case protocol.EventThought:
-		input.Content = map[string]any{"type": "thought", "body": ev.Body}
-	case protocol.EventActionStart:
-		input.Ephemeral = boolPtr(true)
-		input.Content = map[string]any{
-			"type":      "action",
-			"action":    ev.ToolName,
-			"parameter": ev.Parameter,
-		}
-	case protocol.EventActionEnd:
-		input.Ephemeral = boolPtr(false)
-		input.Content = map[string]any{
-			"type":      "action",
-			"action":    ev.ToolName,
-			"parameter": ev.Parameter,
-			"result":    ev.Body,
-		}
 	case protocol.EventError:
 		input.Content = map[string]any{"type": "error", "body": ev.Body}
 	default:
+		// Raw thought and tool action events are intentionally not mirrored to
+		// Linear; the lead agent posts concise milestones via `foregent worker activity`.
 		// Already holding c.mu: use sendAckLocked to avoid re-entrant deadlock!
 		c.sendAckLocked(workerID, ev.TurnID, ev.Seq)
 		return
@@ -926,7 +911,7 @@ func (c *Coordinator) handleTurnDoneLocked(workerID string, done protocol.TurnDo
 		if strings.TrimSpace(body) == "" {
 			body = "Done."
 		}
-		c.streamer.Enqueue(linear.ActivityInput{
+		c.streamer.EnqueueIfNotAwaitingInput(linear.ActivityInput{
 			AgentSessionID: done.LinearSessionID,
 			Content:        map[string]any{"type": "response", "body": body},
 		}, ack)
@@ -1828,6 +1813,7 @@ func (c *Coordinator) dispatchStartTurn(workerID string, frame protocol.StartTur
 		}
 		env["LINEAR_API_TOKEN"] = "Bearer " + tok
 		env["FOREGENT_LINEAR_USER_ID"] = uid
+		env["FOREGENT_LINEAR_SESSION_ID"] = frame.LinearSessionID
 	}
 	if c.githubAuth != nil {
 		owner, _, _ := strings.Cut(frame.RepoSpec.GitHub, "/")

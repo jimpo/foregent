@@ -15,10 +15,15 @@ const (
 )
 
 type activityItem struct {
-	input     linear.ActivityInput
-	ephemeral bool
-	onDone    func()
-	flushCh   chan struct{}
+	input               linear.ActivityInput
+	ephemeral           bool
+	skipIfAwaitingInput bool
+	onDone              func()
+	flushCh             chan struct{}
+}
+
+type sessionStatusChecker interface {
+	AgentSessionStatus(ctx context.Context, sessionID string) (string, error)
 }
 
 // ActivityPoster interface abstracts Linear activity creation for clean testing.
@@ -74,6 +79,17 @@ func (s *SessionStreamer) queueFor(sessionID string) *sessionQueue {
 // Enqueue appends an activity for sessionID without blocking or running any
 // callbacks synchronously on the caller's goroutine.
 func (s *SessionStreamer) Enqueue(in linear.ActivityInput, onDone func()) {
+	s.enqueue(in, false, onDone)
+}
+
+// EnqueueIfNotAwaitingInput appends an activity that is skipped on the drain
+// goroutine if Linear reports the session is currently "awaitingInput" (e.g.
+// because the agent posted an elicitation directly via `foregent worker activity`).
+func (s *SessionStreamer) EnqueueIfNotAwaitingInput(in linear.ActivityInput, onDone func()) {
+	s.enqueue(in, true, onDone)
+}
+
+func (s *SessionStreamer) enqueue(in linear.ActivityInput, skipIfAwaitingInput bool, onDone func()) {
 	ephemeral := in.Ephemeral != nil && *in.Ephemeral
 	q := s.queueFor(in.AgentSessionID)
 
@@ -84,9 +100,9 @@ func (s *SessionStreamer) Enqueue(in linear.ActivityInput, onDone func()) {
 			if last.onDone != nil {
 				q.dropped = append(q.dropped, last.onDone)
 			}
-			q.items[len(q.items)-1] = activityItem{input: in, ephemeral: true, onDone: onDone}
+			q.items[len(q.items)-1] = activityItem{input: in, ephemeral: true, skipIfAwaitingInput: skipIfAwaitingInput, onDone: onDone}
 		} else {
-			q.items = append(q.items, activityItem{input: in, ephemeral: true, onDone: onDone})
+			q.items = append(q.items, activityItem{input: in, ephemeral: true, skipIfAwaitingInput: skipIfAwaitingInput, onDone: onDone})
 		}
 	} else {
 		if len(q.items) >= maxQueuedActivities {
@@ -100,7 +116,7 @@ func (s *SessionStreamer) Enqueue(in linear.ActivityInput, onDone func()) {
 				}
 			}
 		}
-		q.items = append(q.items, activityItem{input: in, ephemeral: ephemeral, onDone: onDone})
+		q.items = append(q.items, activityItem{input: in, ephemeral: ephemeral, skipIfAwaitingInput: skipIfAwaitingInput, onDone: onDone})
 	}
 	if !q.running {
 		q.running = true
@@ -172,12 +188,49 @@ func (s *SessionStreamer) drain(sessionID string, q *sessionQueue) {
 		}
 
 		if s.poster != nil {
-			s.postWithRetry(sessionID, item.input)
+			skip := false
+			if item.skipIfAwaitingInput {
+				if checker, ok := s.poster.(sessionStatusChecker); ok {
+					status, err := s.statusWithRetry(sessionID, checker)
+					if err != nil {
+						s.logger.Warn("agentSessionStatus check failed; posting response anyway", "session", sessionID, "err", err)
+					} else if status == "awaitingInput" {
+						skip = true
+					}
+				}
+			}
+			if !skip {
+				s.postWithRetry(sessionID, item.input)
+			}
 		}
 		if item.onDone != nil {
 			item.onDone()
 		}
 	}
+}
+
+func (s *SessionStreamer) statusWithRetry(sessionID string, checker sessionStatusChecker) (string, error) {
+	delay := s.retryBackoff
+	if delay <= 0 {
+		delay = 200 * time.Millisecond
+	}
+	const maxStatusAttempts = 3
+	var lastErr error
+	for attempt := 1; attempt <= maxStatusAttempts; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		status, err := checker.AgentSessionStatus(ctx, sessionID)
+		cancel()
+		if err == nil {
+			return status, nil
+		}
+		lastErr = err
+		if !linear.IsRetryable(err) || attempt == maxStatusAttempts {
+			return "", lastErr
+		}
+		time.Sleep(delay)
+		delay = min(delay*2, 10*time.Second)
+	}
+	return "", lastErr
 }
 
 func (s *SessionStreamer) postWithRetry(sessionID string, input linear.ActivityInput) {

@@ -88,6 +88,102 @@ func TestStreamerOrderingAndAckAfterPost(t *testing.T) {
 	}
 }
 
+type statusRecordingPoster struct {
+	recordingPoster
+	statusFn func(ctx context.Context, sessionID string) (string, error)
+}
+
+func (p *statusRecordingPoster) AgentSessionStatus(ctx context.Context, sessionID string) (string, error) {
+	return p.statusFn(ctx, sessionID)
+}
+
+func TestStreamerEnqueueIfNotAwaitingInput(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("skips awaitingInput and runs onDone", func(t *testing.T) {
+		p := &statusRecordingPoster{
+			statusFn: func(context.Context, string) (string, error) { return "awaitingInput", nil },
+		}
+		s := coordinator.NewSessionStreamer(p, nil)
+		acked := false
+		s.EnqueueIfNotAwaitingInput(linear.ActivityInput{
+			AgentSessionID: "s1",
+			Content:        map[string]any{"type": "response", "body": "stale"},
+		}, func() { acked = true })
+		s.Flush(ctx, "s1")
+		if !acked || len(p.order) != 0 {
+			t.Fatalf("acked=%v posted=%v, want acked=true posted=[]", acked, p.order)
+		}
+	})
+
+	t.Run("posts when active", func(t *testing.T) {
+		p := &statusRecordingPoster{
+			statusFn: func(context.Context, string) (string, error) { return "active", nil },
+		}
+		s := coordinator.NewSessionStreamer(p, nil)
+		s.EnqueueIfNotAwaitingInput(linear.ActivityInput{
+			AgentSessionID: "s1",
+			Content:        map[string]any{"type": "response", "body": "done"},
+		}, nil)
+		s.Flush(ctx, "s1")
+		if len(p.order) != 1 || p.order[0] != "response" {
+			t.Fatalf("posted=%v, want [response]", p.order)
+		}
+	})
+
+	t.Run("retries transient status error then skips", func(t *testing.T) {
+		calls := 0
+		p := &statusRecordingPoster{
+			statusFn: func(context.Context, string) (string, error) {
+				calls++
+				if calls == 1 {
+					return "", &linear.HTTPError{StatusCode: 502, Body: "bad gateway"}
+				}
+				return "awaitingInput", nil
+			},
+		}
+		s := coordinator.NewSessionStreamer(p, nil)
+		s.EnqueueIfNotAwaitingInput(linear.ActivityInput{
+			AgentSessionID: "s1",
+			Content:        map[string]any{"type": "response", "body": "done"},
+		}, nil)
+		s.Flush(ctx, "s1")
+		if calls != 2 || len(p.order) != 0 {
+			t.Fatalf("calls=%d posted=%v, want calls=2 posted=[]", calls, p.order)
+		}
+	})
+
+	t.Run("falls back to post on persistent status error", func(t *testing.T) {
+		p := &statusRecordingPoster{
+			statusFn: func(context.Context, string) (string, error) {
+				return "", &linear.HTTPError{StatusCode: 400, Body: "linear graphql error: boom"}
+			},
+		}
+		s := coordinator.NewSessionStreamer(p, nil)
+		s.EnqueueIfNotAwaitingInput(linear.ActivityInput{
+			AgentSessionID: "s1",
+			Content:        map[string]any{"type": "response", "body": "done"},
+		}, nil)
+		s.Flush(ctx, "s1")
+		if len(p.order) != 1 {
+			t.Fatalf("posted=%v, want [response]", p.order)
+		}
+	})
+
+	t.Run("posts for non-checker poster", func(t *testing.T) {
+		p := &recordingPoster{}
+		s := coordinator.NewSessionStreamer(p, nil)
+		s.EnqueueIfNotAwaitingInput(linear.ActivityInput{
+			AgentSessionID: "s1",
+			Content:        map[string]any{"type": "response", "body": "done"},
+		}, nil)
+		s.Flush(ctx, "s1")
+		if len(p.order) != 1 {
+			t.Fatalf("posted=%v, want [response]", p.order)
+		}
+	})
+}
+
 func TestE2E_WorktreeLockDoesNotHeadOfLineBlockOtherIssues(t *testing.T) {
 	var mu sync.Mutex
 	issue1Started := make(chan struct{})

@@ -19,18 +19,30 @@ func BuildInitialPrompt(
 ) string {
 	var b strings.Builder
 
-	b.WriteString("<foregent_instructions>\n")
-	b.WriteString("You are working on a single Linear Issue inside an isolated git Worktree.\n")
-	b.WriteString("1. Read FOREGENT.md at the root of the Worktree first, if present; its rules override these defaults.\n")
-	b.WriteString("2. Maintain linear, rebase-based history on the Issue branch (never merge commits).\n")
-	if repo.MergePolicy == config.MergePolicyDirectPush {
-		fmt.Fprintf(&b, "3. Landing policy is `direct-push`: fetch and rebase onto `origin/%s`, verify your changes, push directly via `git push origin HEAD:%s` (if rejected for non-fast-forward, fetch, rebase, re-verify, and push again), mark the Linear Issue Done with `linearis issues update`, and end your Turn.\n", repo.DefaultBranch, repo.DefaultBranch)
-	} else {
-		fmt.Fprintf(&b, "3. Landing policy is `pr`: fetch and rebase onto `origin/%s`, push branch `%s`, open or update a PR with `gh pr create` (force-push with `--force-with-lease` after rebasing), and end your Turn.\n", repo.DefaultBranch, branchName)
+	rebaseTarget := baseBranch
+	if rebaseTarget == "" {
+		rebaseTarget = repo.DefaultBranch
 	}
-	b.WriteString("4. Reply where humans wrote: answer PR feedback on the exact GitHub thread/comment via `gh`, and Linear discussions via `linearis`.\n")
-	b.WriteString("5. To decompose large or cross-Repo work into sub-issues, create child Issues with `linearis issues create --team <TEAM> --parent-ticket <PARENT> --delegate \"$FOREGENT_LINEAR_USER_ID\"` with standalone descriptions (and optional `[repo=...]`, `[harness=...]`, `[model=...]` tags), then end your Turn.\n")
-	b.WriteString("6. Never print or leak credentials or environment tokens.\n")
+
+	b.WriteString("<foregent_instructions>\n")
+	b.WriteString("You are working on a single Linear issue inside an isolated git worktree.\n")
+	b.WriteString("1. Read FOREGENT.md at the root of the worktree first, if present; its rules override these defaults.\n")
+	b.WriteString("2. Follow the `implement` skill if available. Post concise milestone updates with `foregent worker activity [--ephemeral] <thought|elicitation|error> [body]` (milestones only, no per-tool logs, never `response` — end your turn with your final summary; after `elicitation`, end your turn immediately with no further activities).\n")
+	b.WriteString("3. Maintain linear, rebase-based history on the issue branch (never merge commits).\n")
+	if repo.MergePolicy == config.MergePolicyDirectPush {
+		fmt.Fprintf(&b, "4. Merge policy is `direct-push`: fetch and rebase onto `origin/%s`, verify your changes, push directly via `git push origin HEAD:%s` (if rejected for non-fast-forward, fetch, rebase, re-verify, and push again), mark the Linear issue Done with `linearis issues update`, and end your turn.\n", repo.DefaultBranch, repo.DefaultBranch)
+	} else {
+		baseFlag := ""
+		fallbackNote := ""
+		if rebaseTarget != repo.DefaultBranch {
+			baseFlag = fmt.Sprintf(" --base %s", rebaseTarget)
+			fallbackNote = fmt.Sprintf(" (if `origin/%s` does not exist yet, use `origin/%s`)", rebaseTarget, repo.DefaultBranch)
+		}
+		fmt.Fprintf(&b, "4. Merge policy is `pr`: fetch and rebase onto `origin/%s`%s, push branch `%s`, open or update a PR with `gh pr create%s` (force-push with `--force-with-lease` after rebasing), and end your turn.\n", rebaseTarget, fallbackNote, branchName, baseFlag)
+	}
+	b.WriteString("5. Reply where humans wrote: answer PR feedback on the exact GitHub thread/comment via `gh`, and Linear discussions via `linearis`.\n")
+	b.WriteString("6. To decompose large or cross-repo work into sub-issues, create child issues with `linearis issues create --team <TEAM> --parent-ticket <PARENT> --delegate \"$FOREGENT_LINEAR_USER_ID\"` with standalone descriptions (and optional `[repo=...]`, `[harness=...]`, `[model=...]` tags), then end your turn.\n")
+	b.WriteString("7. Never print or leak credentials or environment tokens.\n")
 	b.WriteString("</foregent_instructions>\n\n")
 
 	b.WriteString("<repo_context>\n")

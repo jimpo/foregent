@@ -135,15 +135,16 @@ Foregent V3 distills practical lessons from running Foregent V2 alongside altern
 
 ### 5.3 Linear Activity Streaming
 
-The Worker performs 1-behind buffering of assistant `text` (emitting prior `text` as a `thought` event when a new event arrives, and sending the final `text` in `turn_done.final_text`) and truncates tool output (~500 chars) so Coordinator restarts never lose the final response. The Coordinator maintains a non-blocking per-Session ordered Activity queue (coalescing ephemeral items if Linear is slow) and sends `ack {turn_id, seq}` once each `turn_event`/`turn_done` post finishes or permanently fails:
+The Coordinator owns lifecycle activities (initial acknowledgment, repo `select` elicitation, queued/offline notices, stop/crash fallbacks, and the final `response`/`error` on `turn_done`), while the lead agent posts concise milestone `thought`/`elicitation` updates directly via `foregent worker activity` (`FOREGENT_LINEAR_SESSION_ID` + `LINEAR_API_TOKEN`). Raw Harness `thought`, `action_start`, and `action_end` events are **not** mirrored to Linear (they are still acked so Workers drain unacked buffers, and full raw JSONL logs stay on disk in `<work_root>/logs/`).
 
-| Normalized Worker Event | Linear `AgentActivity` |
+Before posting a normal-completion `response` on `turn_done`, the Coordinator checks `agentSession.status` in Linear on the Session's serialized drain goroutine and skips posting if the Session is already `awaitingInput` (so an agent-posted `elicitation` is never clobbered):
+
+| Source | Linear `AgentActivity` |
 |---|---|
 | Queued / Starting / Offline | `thought` (`ephemeral: true`) |
-| `action_start` (tool call begun) | `action` (`ephemeral: true`, tool name + parameter summary) |
-| `action_end` (tool call finished) | `action` (`ephemeral: false`, tool name + parameter + truncated output) |
-| `thought` (including prior buffered assistant `text`) | `thought` |
-| `turn_done` (`completed`) with `final_text` | `response` |
+| Lead agent via `foregent worker activity` | `thought` (optional `ephemeral`), `elicitation`, `error` |
+| `turn_event` (`thought` / `action_start` / `action_end`) | Acked and dropped (logged locally in Worker JSONL) |
+| `turn_done` (`completed`) with `final_text` | `response` (skipped if Session status is `awaitingInput`) |
 | `turn_done` (`interrupted`, e.g., `stop`) | `response` (`Stopped.`) |
 | `error` / `turn_done` (`failed`) | `error` |
 | Ambiguous Repo routing | `elicitation` (`signal: select`, `options: [...]`) |
@@ -166,7 +167,7 @@ The Worker performs 1-behind buffering of assistant `text` (emitting prior `text
 
 Configured per Repo via `merge_policy` and communicated to the agent in the initial Turn prompt:
 
-- **`pr` (default):** Fetch and rebase onto `origin/<default_branch>` (never merge commits), push `issue.gitBranchName`, open or update a PR via `gh pr create`, and end the Turn. On review/CI/conflict wakes, address the feedback, reply on the exact GitHub thread/comment where the reviewer wrote, force-push with lease after rebasing, and end the Turn.
+- **`pr` (default):** Fetch and rebase onto `origin/<base_branch>` (never merge commits; falling back to `origin/<default_branch>` if `origin/<base_branch>` does not exist yet), push `issue.gitBranchName`, open or update a PR via `gh pr create` (passing `--base <base_branch>` when non-default), and end the Turn. On review/CI/conflict wakes, address the feedback, reply on the exact GitHub thread/comment where the reviewer wrote, force-push with lease after rebasing, and end the Turn.
 - **`direct-push`:** Fetch and rebase onto `origin/<default_branch>`, run verification, push directly via `git push origin HEAD:<default_branch>`. If a concurrent agent moved `origin/<default_branch>` first (GitHub rejects non-fast-forward), fetch, rebase, re-verify, and push again. Once pushed, mark the Linear Issue `Done` via `linearis issues update` and end the Turn.
 
 ### 5.6 Sub-Issue Delegation
@@ -209,7 +210,7 @@ All frames are JSON objects with a `type` discriminator:
 | Worker → Coordinator | `turn_done` | `linear_session_id`, `turn_id`, `seq`, `harness_session_id`, `status` (`completed` \| `interrupted` \| `failed`), `final_text?`, `error?` |
 | Worker → Coordinator | `steer_result` | `linear_session_id`, `turn_id`, `steer_id`, `accepted` |
 | Coordinator → Worker | `ack` | `turn_id`, `seq` |
-| Coordinator → Worker | `start_turn` | `linear_session_id`, `turn_id`, `issue_key`, `is_initial`, `delegated`, `prompt`, `repo_spec` (`name`, `github`, `default_branch`, `merge_policy`, `dotfiles?`, `setup_cmd?`, `teardown_cmd?`), `branch_name`, `base_branch`, `harness`, `model`, `resume_session_id?`, `env` (`LINEAR_API_TOKEN`, `FOREGENT_LINEAR_USER_ID`, `GITHUB_TOKEN`, `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`), `dotfiles_token?` |
+| Coordinator → Worker | `start_turn` | `linear_session_id`, `turn_id`, `issue_key`, `is_initial`, `delegated`, `prompt`, `repo_spec` (`name`, `github`, `default_branch`, `merge_policy`, `dotfiles?`, `setup_cmd?`, `teardown_cmd?`), `branch_name`, `base_branch`, `harness`, `model`, `resume_session_id?`, `env` (`LINEAR_API_TOKEN`, `FOREGENT_LINEAR_USER_ID`, `FOREGENT_LINEAR_SESSION_ID`, `GITHUB_TOKEN`, `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`), `dotfiles_token?` |
 | Coordinator → Worker | `steer_turn` | `linear_session_id`, `turn_id`, `steer_id`, `message` |
 | Coordinator → Worker | `stop_turn` | `linear_session_id`, `turn_id` |
 | Coordinator → Worker | `cleanup_issue` | `issue_key`, `repo_github`, `teardown_cmd?` |
@@ -250,11 +251,11 @@ Each adapter is backed by an opt-in contract test (`//go:build contract`) agains
 
 - **No mutation of `~/.claude/skills` or `~/.agents/skills`:** Worker boxes managed with Nix Home Manager often mount skill directories as read-only Nix store symlinks. Foregent never writes into user skill directories.
 - **Initial Turn prompt:** The Coordinator assembles a compact, uniform prompt containing:
-  1. `<foregent_instructions>` — minimal lifecycle rules: read `FOREGENT.md` first (which wins over defaults), maintain linear rebase-based history on `issue.gitBranchName`, land per `merge_policy` (`pr` vs. `direct-push`), reply where humans wrote (`gh` for PR threads, `linearis` for Linear discussions), use `linearis issues create --team <TEAM> --parent-ticket <PARENT> --delegate "$FOREGENT_LINEAR_USER_ID"` for sub-issues, and never leak credentials.
+  1. `<foregent_instructions>` — minimal lifecycle rules: read `FOREGENT.md` first (which wins over defaults), follow the `implement` skill if available and use `foregent worker activity` for concise milestone updates (never `response`), maintain linear rebase-based history on the issue branch, land per `merge_policy` (`pr` vs. `direct-push`, rebasing onto `base_branch`), reply where humans wrote (`gh` for PR threads, `linearis` for Linear discussions), use `linearis issues create --team <TEAM> --parent-ticket <PARENT> --delegate "$FOREGENT_LINEAR_USER_ID"` for sub-issues, and never leak credentials.
   2. `<repo_context>` — Repo name, GitHub slug, `default_branch`, `merge_policy`, `branch_name`, `base_branch`.
   3. `<linear_issue>` — pre-hydrated snapshot (identifier, team key, title, description, state, labels, URL, parent/children, recent threaded comments, attachment URLs, Linear workspace/team `guidance`, and trigger type: delegated vs. `@mention` + triggering comment).
 - **Follow-up / Wake prompts:** Minimal structured payload naming `Source` (Linear reply, GitHub PR review/comment, GitHub CI failure, `default_branch` conflict, sub-issue closed, or Issue edit), `Actor`, `Link`, and content.
-- **Turn environment:** Inherits Worker environment (`SCCACHE_DIR`, `RUSTC_WRAPPER`, Harness auth) plus per-Turn overrides from the Coordinator: `LINEAR_API_TOKEN="Bearer <app_token>"` (which `linearis` passes verbatim for GraphQL calls; signed attachment URLs are preferred for downloads because `linearis files download` prepends `Bearer `), `FOREGENT_LINEAR_USER_ID` (the app's `viewer.id`), `GITHUB_TOKEN` (per-owner GitHub App installation token with 45–60 min runway), and git commit identity (`GIT_AUTHOR_NAME`, `GIT_COMMITTER_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_EMAIL` set from the App's `<slug>[bot]` and `<user_id>+<slug>[bot]@users.noreply.github.com`). The Worker also appends a `GIT_CONFIG_*` `http.https://github.com/.extraHeader` entry for `GITHUB_TOKEN` so both `git push`/`git fetch` and `gh` authenticate automatically without host-level git credentials.
+- **Turn environment:** Inherits Worker environment (`SCCACHE_DIR`, `RUSTC_WRAPPER`, Harness auth) plus per-Turn overrides from the Coordinator: `LINEAR_API_TOKEN="Bearer <app_token>"` (which `linearis` and `foregent worker activity` pass verbatim for GraphQL calls; signed attachment URLs are preferred for downloads because `linearis files download` prepends `Bearer `), `FOREGENT_LINEAR_USER_ID` (the app's `viewer.id`), `FOREGENT_LINEAR_SESSION_ID` (the active Linear `AgentSession` ID), `GITHUB_TOKEN` (per-owner GitHub App installation token with 45–60 min runway), and git commit identity (`GIT_AUTHOR_NAME`, `GIT_COMMITTER_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_EMAIL` set from the App's `<slug>[bot]` and `<user_id>+<slug>[bot]@users.noreply.github.com`). The Worker also appends a `GIT_CONFIG_*` `http.https://github.com/.extraHeader` entry for `GITHUB_TOKEN` so both `git push`/`git fetch` and `gh` authenticate automatically without host-level git credentials.
 
 ---
 
@@ -265,6 +266,7 @@ Each adapter is backed by an opt-in contract test (`//go:build contract`) agains
 Single production Go binary (`foregent`):
 - `foregent coordinator --config /etc/foregent/config.toml`
 - `foregent worker --coordinator wss://... --work-root ~/.foregent --max-concurrent-runs 3 [--tags devbox,rust]`
+- `foregent worker activity [--ephemeral] <thought|elicitation|error> [body]`
 
 Plus a separate dev/test CLI (`cmd/foregent-sim`) not bundled in the production binary.
 
