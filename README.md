@@ -65,7 +65,7 @@ go test -tags=contract -v ./internal/harness ./internal/linear ./internal/github
 
 ## Deployment
 
-- **Container image:** [deploy/Dockerfile](deploy/Dockerfile) builds a minimal distroless static image (`cmd/foregent` only, non-root UID `65532`). Build from the repository root and push to your registry:
+- **Container image:** [deploy/Dockerfile](deploy/Dockerfile) builds a minimal distroless static image for the **Coordinator** (`cmd/foregent` only, non-root UID `65532`, `linux/amd64` + `linux/arm64`). [.github/workflows/ci.yml](.github/workflows/ci.yml) runs `gofmt`, `go vet`, and `go test -race` on pushes to `main`, then builds and pushes `ghcr.io/<owner>/<repo>:sha-<commit>` and `:latest`. To build locally from the repository root:
   ```bash
   docker build -f deploy/Dockerfile -t ghcr.io/jimpo/foregent:v0.1.0 .
   docker push ghcr.io/jimpo/foregent:v0.1.0
