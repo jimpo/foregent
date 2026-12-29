@@ -318,9 +318,21 @@ sleep 30
 		tmp := t.TempDir()
 		script := filepath.Join(tmp, "fake-agy-hang")
 		code := `#!/bin/sh
-sleep 0.05
-echo '{"event":"result","result":{"conversation_id":"a-eof","status":"SUCCESS","response":"ok-agy"}}'
-sleep 30
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+      ;;
+    *'"method":"session/new"'*)
+      echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"a-eof"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"a-eof","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok-agy"}}}}'
+      echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      sleep 30
+      ;;
+  esac
+done
 `
 		if err := os.WriteFile(script, []byte(code), 0o755); err != nil {
 			t.Fatal(err)
@@ -329,7 +341,7 @@ sleep 30
 		if err != nil {
 			t.Fatal(err)
 		}
-		ah := h.(*agyHandle)
+		ah := h.(*acpHandle)
 		ah.proc.mu.Lock()
 		ah.proc.exitGrace = 150 * time.Millisecond
 		ah.proc.mu.Unlock()

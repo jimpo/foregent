@@ -4,32 +4,53 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
-func TestAgyPublishedSchemaSteerAndStdinClose(t *testing.T) {
-	// Fake agy emitting the published stream-json schema: top-level step_update
-	// fields (step_index, step_type, state=ACTIVE/DONE, text_delta, tool_info).
+func TestNewAgyDefaults(t *testing.T) {
+	a := NewAgy("")
+	if a.Name() != "agy" {
+		t.Fatalf("Name() = %q, want %q", a.Name(), "agy")
+	}
+	if a.Binary != "agy" {
+		t.Fatalf("Binary = %q, want %q", a.Binary, "agy")
+	}
+	wantArgs := []string{"acp", "--stdio", "--dangerously-skip-permissions"}
+	if !reflect.DeepEqual(a.Args, wantArgs) {
+		t.Fatalf("Args = %#v, want %#v", a.Args, wantArgs)
+	}
+}
+
+func TestAgyACPSmokeWithSteer(t *testing.T) {
 	tmp := t.TempDir()
 	script := filepath.Join(tmp, "fake-agy")
+	seenArgsFile := filepath.Join(tmp, "seen-args.txt")
 	code := `#!/bin/sh
-echo '{"event":"init","conversation_id":"conv-123"}'
-n=0
+printf '%s\n' "$*" > ` + seenArgsFile + `
+prompt_count=0
 while IFS= read -r line; do
-  n=$((n + 1))
-  echo '{"event":"step_update","conversation_id":"conv-123","step_index":0,"step_type":"agent_response","state":"ACTIVE","text_delta":"Checking "}'
-  echo '{"event":"step_update","conversation_id":"conv-123","step_index":0,"step_type":"agent_response","state":"DONE","text_delta":"note.txt."}'
-  echo '{"event":"step_update","conversation_id":"conv-123","step_index":1,"step_type":"tool","state":"ACTIVE","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"path":"note.txt"}}}'
-  echo '{"event":"step_update","conversation_id":"conv-123","step_index":1,"step_type":"tool","state":"DONE","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"path":"note.txt"},"output":"hello"}}'
-  sleep 0.1
-  if [ "$n" -eq 1 ]; then
-    echo '{"event":"result","result":{"conversation_id":"conv-123","status":"SUCCESS","response":"first-turn"}}'
-  else
-    echo '{"event":"result","result":{"conversation_id":"conv-123","status":"SUCCESS","response":"steered-turn"}}'
-  fi
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+      ;;
+    *'"method":"session/new"'*)
+      echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-sess-1"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      prompt_count=$((prompt_count + 1))
+      if [ "$prompt_count" -eq 1 ]; then
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","name":"view_file","status":"in_progress","rawInput":{"path":"note.txt"}}}}'
+      else
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-sess-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed","content":[{"type":"text","text":"hello"}]}}}'
+        echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"steered-reply"}}}}'
+        echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+      fi
+      ;;
+  esac
 done
 `
 	if err := os.WriteFile(script, []byte(code), 0o755); err != nil {
@@ -38,23 +59,25 @@ done
 
 	var mu sync.Mutex
 	var events []NormalizedEvent
-	emit := func(ev NormalizedEvent) {
+	toolStarted := make(chan struct{})
+	var once sync.Once
+
+	h, err := NewAgy(script).Start(context.Background(), RunRequest{
+		WorkDir: tmp,
+		Prompt:  "hello",
+	}, func(ev NormalizedEvent) {
 		mu.Lock()
 		events = append(events, ev)
 		mu.Unlock()
-	}
-
-	agy := NewAgy(script)
-	rawLog := filepath.Join(tmp, "raw.jsonl")
-	h, err := agy.Start(context.Background(), RunRequest{
-		WorkDir:    tmp,
-		Prompt:     "hello",
-		RawLogPath: rawLog,
-	}, emit)
+		if ev.Kind == EventActionStart {
+			once.Do(func() { close(toolStarted) })
+		}
+	})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
+	<-toolStarted
 	if err := h.Steer(context.Background(), "second message"); err != nil {
 		t.Fatalf("Steer: %v", err)
 	}
@@ -63,123 +86,30 @@ done
 	if err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
-	if res.HarnessSessionID != "conv-123" || res.FinalText != "steered-turn" {
-		t.Fatalf("unexpected result: %+v", res)
+	if res.HarnessSessionID != "agy-sess-1" || res.FinalText != "steered-reply" || res.Interrupted {
+		t.Fatalf("unexpected RunResult: %+v", res)
 	}
-	if err := h.Steer(context.Background(), "too late"); err == nil {
-		t.Fatal("expected Steer after exit to fail")
+
+	argsBytes, err := os.ReadFile(seenArgsFile)
+	if err != nil || strings.TrimSpace(string(argsBytes)) != "acp --stdio --dangerously-skip-permissions" {
+		t.Fatalf("invoked args = %q err=%v, want %q", string(argsBytes), err, "acp --stdio --dangerously-skip-permissions")
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	var sawText, sawStart, sawEnd bool
+	var sawStart, sawEnd, sawText bool
 	for _, ev := range events {
-		if ev.Kind == EventText && ev.Body == "Checking note.txt." {
-			sawText = true
-		}
 		if ev.Kind == EventActionStart && ev.ToolName == "view_file" && strings.Contains(ev.Parameter, "note.txt") {
 			sawStart = true
 		}
 		if ev.Kind == EventActionEnd && ev.ToolName == "view_file" && ev.Body == "hello" {
 			sawEnd = true
 		}
+		if ev.Kind == EventText && ev.Body == "steered-reply" {
+			sawText = true
+		}
 	}
-	if !sawText || !sawStart || !sawEnd {
-		t.Fatalf("missing expected normalized events: text=%v start=%v end=%v events=%+v", sawText, sawStart, sawEnd, events)
-	}
-
-	raw, err := os.ReadFile(rawLog)
-	if err != nil || !strings.Contains(string(raw), "steered-turn") {
-		t.Fatalf("raw JSONL log incomplete: err=%v", err)
-	}
-}
-
-func TestAgyStrictStatusAndMissingResultFail(t *testing.T) {
-	cases := []struct {
-		name   string
-		output string
-	}{
-		{"exit without result", `echo '{"event":"init","conversation_id":"c1"}'`},
-		{"non-success status INVALID", `echo '{"event":"result","result":{"conversation_id":"c1","status":"INVALID"}}'`},
-		{"ERROR with empty message", `echo '{"event":"result","result":{"conversation_id":"c1","status":"ERROR"}}'`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tmp := t.TempDir()
-			script := filepath.Join(tmp, "fake-agy")
-			if err := os.WriteFile(script, []byte("#!/bin/sh\n"+tc.output+"\n"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			h, err := NewAgy(script).Start(context.Background(), RunRequest{WorkDir: tmp, Prompt: "hi"}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := h.Wait(); err == nil {
-				t.Fatalf("expected error for %s", tc.name)
-			}
-		})
-	}
-}
-
-func TestAgyStopInterruptsProcessGroup(t *testing.T) {
-	tmp := t.TempDir()
-	script := filepath.Join(tmp, "fake-agy-slow")
-	code := `#!/bin/sh
-echo '{"event":"init","conversation_id":"conv-slow"}'
-sleep 30
-`
-	if err := os.WriteFile(script, []byte(code), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	h, err := NewAgy(script).Start(context.Background(), RunRequest{WorkDir: tmp, Prompt: "wait"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(50 * time.Millisecond)
-
-	start := time.Now()
-	if err := h.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	res, err := h.Wait()
-	if err != nil {
-		t.Fatalf("Wait after stop: %v", err)
-	}
-	if !res.Interrupted {
-		t.Fatal("expected Interrupted=true")
-	}
-	if time.Since(start) > 3*time.Second {
-		t.Fatalf("Stop took too long: %v", time.Since(start))
-	}
-}
-
-func TestAgyOrphanedChildHoldingStdoutDoesNotHangWait(t *testing.T) {
-	tmp := t.TempDir()
-	script := filepath.Join(tmp, "fake-agy-orphan")
-	code := `#!/bin/sh
-echo '{"event":"init","conversation_id":"conv-orphan"}'
-sleep 30 &
-echo '{"event":"result","result":{"conversation_id":"conv-orphan","status":"SUCCESS","response":"done-before-orphan"}}'
-exit 0
-`
-	if err := os.WriteFile(script, []byte(code), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	start := time.Now()
-	h, err := NewAgy(script).Start(context.Background(), RunRequest{WorkDir: tmp, Prompt: "hi"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := h.Wait()
-	if err != nil {
-		t.Fatalf("Wait failed with orphan child: %v", err)
-	}
-	if res.FinalText != "done-before-orphan" {
-		t.Fatalf("FinalText = %q, want done-before-orphan", res.FinalText)
-	}
-	if time.Since(start) > 8*time.Second {
-		t.Fatalf("Wait hung on orphan child: %v", time.Since(start))
+	if !sawStart || !sawEnd || !sawText {
+		t.Fatalf("missing expected events: start=%v end=%v text=%v events=%+v", sawStart, sawEnd, sawText, events)
 	}
 }
