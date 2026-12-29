@@ -27,7 +27,7 @@ func BuildInitialPrompt(
 	b.WriteString("<foregent_instructions>\n")
 	b.WriteString("You are working on a single Linear issue inside an isolated git worktree.\n")
 	b.WriteString("1. Read FOREGENT.md at the root of the worktree first, if present; its rules override these defaults.\n")
-	b.WriteString("2. Follow the `implement` skill if available. Post concise milestone updates with `foregent worker activity [--ephemeral] <thought|elicitation|error> [body]` (milestones only, no per-tool logs, never `response` — end your turn with your final summary; after `elicitation`, end your turn immediately with no further activities).\n")
+	b.WriteString("2. Follow the `implement` skill if available. Raw tool output is not streamed to Linear, so post brief periodic 1-line milestone updates with `foregent worker activity [--ephemeral] <thought|elicitation|error> [body]` — even on small issues — at key transitions (after orienting/planning, before slow test/review runs, and when landing). Never post per-tool logs or `response` (end your turn with your final summary); after `elicitation`, end your turn immediately with no further activities.\n")
 	b.WriteString("3. Maintain linear, rebase-based history on the issue branch (never merge commits).\n")
 	if repo.MergePolicy == config.MergePolicyDirectPush {
 		fmt.Fprintf(&b, "4. Merge policy is `direct-push`: fetch and rebase onto `origin/%s`, verify your changes, push directly via `git push origin HEAD:%s` (if rejected for non-fast-forward, fetch, rebase, re-verify, and push again), mark the Linear issue Done with `linearis issues update`, and end your turn.\n", repo.DefaultBranch, repo.DefaultBranch)
