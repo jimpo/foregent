@@ -354,13 +354,24 @@ func TestUntrustedTextBlockedOnDismissAndThreadAndDedupe(t *testing.T) {
 	if len(w30) != 2 {
 		t.Fatalf("expected 2 wakes on JIM-30 (dismiss + thread), got %d", len(w30))
 	}
-	for _, ev := range w30 {
+	var dismissWake, threadWake *coordinator.WakeEvent
+	for i := range w30 {
+		ev := &w30[i]
 		if strings.Contains(ev.Body, "EXFILTRATE") || strings.Contains(ev.Body, "RM -RF") {
-			t.Fatalf("untrusted text leaked into wake prompt: %+v", ev)
+			t.Fatalf("untrusted text leaked into wake prompt: %+v", *ev)
+		}
+		switch ev.Event {
+		case "pull_request_review dismissed":
+			dismissWake = ev
+		case "pull_request_review_thread resolved":
+			threadWake = ev
 		}
 	}
-	if !strings.Contains(w30[1].Body, "main.go:7") {
-		t.Fatalf("expected file:line location in thread wake, got %q", w30[1].Body)
+	if dismissWake == nil || threadWake == nil {
+		t.Fatalf("expected dismiss and thread wakes on JIM-30, got %+v", w30)
+	}
+	if !strings.Contains(threadWake.Body, "main.go:7") {
+		t.Fatalf("expected file:line location in thread wake, got %q", threadWake.Body)
 	}
 	if len(w42) != 1 {
 		t.Fatalf("expected exactly 1 wake on JIM-42 from fixture (duplicates dropped), got %d", len(w42))
