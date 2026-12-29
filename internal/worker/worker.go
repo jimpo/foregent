@@ -585,10 +585,11 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		resumeID = sess.HarnessSessionID
 	}
 
-	harnessEnv := make(map[string]string, len(f.Env)+4)
+	harnessEnv := make(map[string]string, len(f.Env)+5)
 	for k, v := range f.Env {
 		harnessEnv[k] = v
 	}
+	ensureSelfOnPath(harnessEnv)
 	if ghToken != "" {
 		appendGitHubAuthConfig(harnessEnv, ghToken)
 		if harnessEnv["GIT_TERMINAL_PROMPT"] == "" {
@@ -836,4 +837,35 @@ func sameGitHubOwner(slugA, slugB string) bool {
 	ownerA, _, _ := strings.Cut(slugA, "/")
 	ownerB, _, _ := strings.Cut(slugB, "/")
 	return ownerA != "" && strings.EqualFold(ownerA, ownerB)
+}
+
+// ensureSelfOnPath ensures the directory containing the running foregent binary
+// is on PATH for spawned Harnesses so agents can always invoke `foregent worker activity`.
+func ensureSelfOnPath(env map[string]string) {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return
+	}
+	prependPathDir(env, filepath.Dir(exe))
+}
+
+func prependPathDir(env map[string]string, dir string) {
+	dir = filepath.Clean(dir)
+	if dir == "" || dir == "." {
+		return
+	}
+	cur, hasOverride := env["PATH"]
+	if !hasOverride {
+		cur = os.Getenv("PATH")
+	}
+	for _, entry := range filepath.SplitList(cur) {
+		if entry != "" && filepath.Clean(entry) == dir {
+			return
+		}
+	}
+	if cur == "" {
+		env["PATH"] = dir
+		return
+	}
+	env["PATH"] = dir + string(os.PathListSeparator) + cur
 }

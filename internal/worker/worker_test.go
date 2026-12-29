@@ -271,4 +271,67 @@ func TestWorkerInjectsGitAuthEnvAndCommitIdentity(t *testing.T) {
 	if got := strings.TrimSpace(string(out)); got != wantIdentity {
 		t.Fatalf("git commit identity = %q, want %q", got, wantIdentity)
 	}
+
+	// Verify the worker's own binary directory is on PATH for spawned Harnesses.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	exeDir := filepath.Clean(filepath.Dir(exe))
+	var mergedPath string
+	for _, kv := range harness.MergeEnv(req.Env) {
+		if v, ok := strings.CutPrefix(kv, "PATH="); ok {
+			mergedPath = v
+		}
+	}
+	foundExeDir := false
+	for _, entry := range filepath.SplitList(mergedPath) {
+		if entry != "" && filepath.Clean(entry) == exeDir {
+			foundExeDir = true
+			break
+		}
+	}
+	if !foundExeDir {
+		t.Errorf("merged PATH = %q does not contain worker executable dir %q", mergedPath, exeDir)
+	}
+}
+
+func TestPrependPathDir(t *testing.T) {
+	sep := string(os.PathListSeparator)
+
+	t.Run("prepends when missing", func(t *testing.T) {
+		env := map[string]string{"PATH": "/usr/bin" + sep + "/bin"}
+		prependPathDir(env, "/opt/foregent/bin")
+		want := "/opt/foregent/bin" + sep + "/usr/bin" + sep + "/bin"
+		if env["PATH"] != want {
+			t.Fatalf("PATH = %q, want %q", env["PATH"], want)
+		}
+	})
+
+	t.Run("deduplicates clean match", func(t *testing.T) {
+		env := map[string]string{"PATH": "/usr/bin" + sep + "/opt/foregent/bin/"}
+		prependPathDir(env, "/opt/foregent/bin")
+		want := "/usr/bin" + sep + "/opt/foregent/bin/"
+		if env["PATH"] != want {
+			t.Fatalf("PATH = %q, want %q", env["PATH"], want)
+		}
+	})
+
+	t.Run("sets PATH when empty", func(t *testing.T) {
+		env := map[string]string{"PATH": ""}
+		prependPathDir(env, "/opt/foregent/bin")
+		if env["PATH"] != "/opt/foregent/bin" {
+			t.Fatalf("PATH = %q, want /opt/foregent/bin", env["PATH"])
+		}
+	})
+
+	t.Run("falls back to process PATH when unset", func(t *testing.T) {
+		t.Setenv("PATH", "/usr/bin"+sep+"/bin")
+		env := map[string]string{}
+		prependPathDir(env, "/opt/foregent/bin")
+		want := "/opt/foregent/bin" + sep + "/usr/bin" + sep + "/bin"
+		if env["PATH"] != want {
+			t.Fatalf("PATH = %q, want %q", env["PATH"], want)
+		}
+	})
 }

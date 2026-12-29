@@ -34,7 +34,8 @@ let
     ++ lib.optionals (cfg.tags != [ ]) [ "--tags" (lib.concatStringsSep "," cfg.tags) ];
 
   pathEntries =
-    (map (p: "${p}/bin") cfg.extraPackages)
+    [ "${cfg.package}/bin" ]
+    ++ (map (p: "${p}/bin") cfg.extraPackages)
     ++ cfg.extraPath
     ++ [
       "${config.home.profileDirectory}/bin"
