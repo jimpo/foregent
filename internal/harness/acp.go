@@ -34,20 +34,20 @@ func NewACP(name, binary string, args []string) *ACP {
 	}
 }
 
-func (a *ACP) Name() string { return a.name }
+func (a *ACP) Name() string {
+	if a.name == "" {
+		return "acp"
+	}
+	return a.name
+}
 
 func (a *ACP) Start(ctx context.Context, req RunRequest, emit func(NormalizedEvent)) (RunHandle, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 
-	name := a.name
-	if name == "" {
-		name = "acp"
-	}
-
 	h := &acpHandle{
-		name:           name,
+		name:           a.Name(),
 		emit:           emit,
 		steerAckWindow: defaultACPSteerAckWindow,
 		pending:        make(map[int64]chan acpRPCResponse),
@@ -376,14 +376,28 @@ func (h *acpHandle) Steer(ctx context.Context, message string) error {
 			return errors.New(resp.Err)
 		}
 		return nil
-	case <-earlierDone:
-		return nil
-	case <-timer.C:
-		return nil
 	case <-ctx.Done():
 		// The prompt was already written; cancellation/timeout leaves delivery unconfirmed.
 		return ctx.Err()
+	case <-earlierDone:
+	case <-timer.C:
 	}
+
+	h.mu.Lock()
+	delete(h.steerWaiters, id)
+	h.mu.Unlock()
+
+	select {
+	case resp, ok := <-ackCh:
+		if !ok {
+			return fmt.Errorf("%s closed before steer prompt response", h.name)
+		}
+		if resp.Err != "" {
+			return errors.New(resp.Err)
+		}
+	default:
+	}
+	return nil
 }
 
 func (h *acpHandle) Stop(_ context.Context) error {
@@ -508,6 +522,11 @@ func acpErrorString(rpcErr *acpRPCError) string {
 }
 
 func (h *acpHandle) handlePromptResponse(id int64, msg acpWireMessage) {
+	resp := acpRPCResponse{
+		Result: msg.Result,
+		Err:    acpErrorString(msg.Error),
+	}
+
 	h.mu.Lock()
 	ackCh, ok := h.activePrompts[id]
 	if !ok {
@@ -516,36 +535,28 @@ func (h *acpHandle) handlePromptResponse(id int64, msg acpWireMessage) {
 	}
 	delete(h.activePrompts, id)
 	_, steerStillWaiting := h.steerWaiters[id]
+	if ackCh != nil && steerStillWaiting {
+		// Buffered size 1 with a single sender; closePending runs strictly after stdout exits.
+		ackCh <- resp
+	}
 	remaining := len(h.activePrompts)
 	if remaining == 0 {
 		h.turnCompleted = true
 	}
 	h.mu.Unlock()
 
-	resp := acpRPCResponse{
-		Result: msg.Result,
-		Err:    acpErrorString(msg.Error),
-	}
-	if ackCh != nil {
-		ackCh <- resp
-	}
-
 	if remaining > 0 {
-		if msg.Error == nil {
-			h.flushBuffers(true, true)
-			h.mu.Lock()
-			for waitID, waiter := range h.steerWaiters {
-				if id < waitID {
-					close(waiter)
-					delete(h.steerWaiters, waitID)
-				}
+		h.flushBuffers(true, true)
+		h.mu.Lock()
+		for waitID, waiter := range h.steerWaiters {
+			if id < waitID {
+				close(waiter)
+				delete(h.steerWaiters, waitID)
 			}
-			h.mu.Unlock()
-		} else if !steerStillWaiting {
-			h.flushBuffers(true, true)
-			if h.emit != nil {
-				h.emit(NormalizedEvent{Kind: EventError, Body: resp.Err})
-			}
+		}
+		h.mu.Unlock()
+		if msg.Error != nil && !steerStillWaiting && h.emit != nil {
+			h.emit(NormalizedEvent{Kind: EventError, Body: resp.Err})
 		}
 		return
 	}

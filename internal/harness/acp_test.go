@@ -803,3 +803,95 @@ done
 		}
 	})
 }
+
+func TestACPSteerZeroAckWindowExactlyOneRejectionSignal(t *testing.T) {
+	if got := (&ACP{}).Name(); got != "acp" {
+		t.Fatalf("zero-value Name() = %q, want acp", got)
+	}
+
+	for i := 0; i < 10; i++ {
+		tmp := t.TempDir()
+		script := filepath.Join(tmp, "fake-acp-zero-ack")
+		code := `#!/bin/sh
+prompt_count=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+      ;;
+    *'"method":"session/new"'*)
+      echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"zero-ack-sess"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      prompt_count=$((prompt_count + 1))
+      if [ "$prompt_count" -eq 1 ]; then
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"zero-ack-sess","update":{"sessionUpdate":"tool_call","toolCallId":"tc-zero","name":"bash","status":"in_progress"}}}'
+      else
+        echo '{"jsonrpc":"2.0","id":4,"error":{"code":-32600,"message":"prompt already active"}}'
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"zero-ack-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Prompt 1 ok"}}}}'
+        echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      fi
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(script, []byte(code), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		toolStarted := make(chan struct{})
+		var once sync.Once
+		var mu sync.Mutex
+		var events []NormalizedEvent
+		h, err := NewACP("", script, nil).Start(context.Background(), RunRequest{WorkDir: tmp, Prompt: "go"}, func(ev NormalizedEvent) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+			if ev.Kind == EventActionStart {
+				once.Do(func() { close(toolStarted) })
+			}
+		})
+		if err != nil {
+			t.Fatalf("iter %d: Start: %v", i, err)
+		}
+
+		<-toolStarted
+		ah := h.(*acpHandle)
+		ah.mu.Lock()
+		ah.steerAckWindow = 0
+		ah.mu.Unlock()
+
+		steerErr := h.Steer(context.Background(), "rejected steer")
+		if steerErr != nil && !strings.Contains(steerErr.Error(), "prompt already active") {
+			t.Fatalf("iter %d: unexpected Steer error: %v", i, steerErr)
+		}
+
+		res, err := h.Wait()
+		if err != nil {
+			t.Fatalf("iter %d: Wait: %v", i, err)
+		}
+		if res.FinalText != "Prompt 1 ok" {
+			t.Fatalf("iter %d: FinalText = %q, want Prompt 1 ok", i, res.FinalText)
+		}
+
+		mu.Lock()
+		var errEvents []string
+		for _, ev := range events {
+			if ev.Kind == EventError {
+				errEvents = append(errEvents, ev.Body)
+			}
+		}
+		mu.Unlock()
+
+		if len(errEvents) > 1 {
+			t.Fatalf("iter %d: expected at most 1 EventError, got %#v", i, errEvents)
+		}
+		sawEventError := len(errEvents) == 1
+		if sawEventError && !strings.Contains(errEvents[0], "prompt already active") {
+			t.Fatalf("iter %d: unexpected EventError %q", i, errEvents[0])
+		}
+		if (steerErr != nil) == sawEventError {
+			t.Fatalf("iter %d: expected exactly one rejection signal (steerErr=%v, sawEventError=%v, errEvents=%#v)", i, steerErr, sawEventError, errEvents)
+		}
+	}
+}
