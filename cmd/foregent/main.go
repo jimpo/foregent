@@ -80,6 +80,13 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 	linearAPIURL := os.Getenv("LINEAR_API_URL")
 	tokens := linear.NewTokenProvider(linearAPIURL, os.Getenv("LINEAR_CLIENT_ID"), os.Getenv("LINEAR_CLIENT_SECRET"), nil)
 	linearClient := linear.NewClient(linearAPIURL, tokens, nil)
+	linearCtx, linearCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	viewerID, err := linearClient.ViewerID(linearCtx)
+	linearCancel()
+	if err != nil {
+		return fmt.Errorf("authenticate linear app: %w", err)
+	}
+	logger.Info("linear app authenticated", "viewer_id", viewerID)
 
 	ghAuth, err := loadGitHubAppAuth()
 	if err != nil {
