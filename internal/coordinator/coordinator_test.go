@@ -10,10 +10,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/jimpo/foregent/internal/config"
@@ -219,11 +221,13 @@ func TestRoutingPrecedenceAndTags(t *testing.T) {
 }
 
 func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
+	var env *e2eEnv
 	var seenEnv map[string]string
 	var seenPrompt string
 	var seenWorkDir string
 	var mu sync.Mutex
 
+	longParam := strings.Repeat("p", 250)
 	fh := &fakeHarness{
 		name: "agy",
 		run: func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) *fakeHandle {
@@ -236,7 +240,28 @@ func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
 				waitFn: func() (harness.RunResult, error) {
 					emit(harness.NormalizedEvent{Kind: harness.EventText, Body: "Looking at README.md"})
 					emit(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "read_file", Parameter: "README.md"})
+					emit(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "  ", Parameter: longParam})
+					// Tool calls invoking `foregent worker activity` must be dropped so they never race with elicitations.
+					emit(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "run_command", Parameter: "foregent worker activity thought 'milestone'"})
 					emit(harness.NormalizedEvent{Kind: harness.EventActionEnd, ToolName: "read_file", Parameter: "README.md", Body: "# demo"})
+
+					// Wait for the 2 ephemeral action_starts to post before turn_done
+					// (since turn_done's durable response drops any still-queued ephemeral items).
+					waitCtx, cancelWait := context.WithTimeout(ctx, 3*time.Second)
+					_, err := env.sim.WaitForActivity(waitCtx, req.Env["FOREGENT_LINEAR_SESSION_ID"], func(list []sim.RecordedActivity) bool {
+						count := 0
+						for _, a := range list {
+							if a.Content["type"] == "action" {
+								count++
+							}
+						}
+						return count >= 2
+					})
+					cancelWait()
+					if err != nil {
+						return harness.RunResult{}, err
+					}
+
 					emit(harness.NormalizedEvent{Kind: harness.EventText, Body: "All done!"})
 					return harness.RunResult{HarnessSessionID: "agy-thread-1"}, nil
 				},
@@ -244,7 +269,7 @@ func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
 		},
 	}
 
-	env := setupE2E(t, singleRepoTOML, 2, fh)
+	env = setupE2E(t, singleRepoTOML, 2, fh)
 	iss := env.sim.CreateIssue(sim.CreateIssueOpts{
 		Identifier:  "JIM-10",
 		Title:       "Add widget",
@@ -277,15 +302,22 @@ func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
 		t.Fatalf("expected In Progress after delegation, got %+v", updated.State)
 	}
 
-	// Verify raw Harness thought/action events are NOT mirrored to Linear;
-	// only Coordinator lifecycle thoughts and the final response appear.
+	// Verify EventActionStart streams as ephemeral action (with "tool" fallback and
+	// 200-rune parameter truncation), while EventActionEnd and raw thought/text stay dropped.
 	var types []string
 	var finalResp string
+	var actions []sim.RecordedActivity
 	for _, a := range acts {
 		tp, _ := a.Content["type"].(string)
 		types = append(types, tp)
 		if tp == "action" {
-			t.Fatalf("unexpected raw action activity posted to Linear: %+v", a)
+			if a.Ephemeral == nil || !*a.Ephemeral {
+				t.Fatalf("expected action activity to be ephemeral, got %+v", a)
+			}
+			if _, hasResult := a.Content["result"]; hasResult {
+				t.Fatalf("unexpected action_end result in Linear action activity: %+v", a)
+			}
+			actions = append(actions, a)
 		}
 		if tp == "thought" {
 			if body, _ := a.Content["body"].(string); body == "Looking at README.md" {
@@ -295,6 +327,20 @@ func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
 		if tp == "response" {
 			finalResp, _ = a.Content["body"].(string)
 		}
+	}
+	if len(actions) != 2 {
+		t.Fatalf("expected 2 ephemeral action activities, got %d (%+v)", len(actions), actions)
+	}
+	if actions[0].Content["action"] != "read_file" || actions[0].Content["parameter"] != "README.md" {
+		t.Fatalf("unexpected first action activity: %+v", actions[0].Content)
+	}
+	gotFallbackAction, _ := actions[1].Content["action"].(string)
+	gotTruncParam, _ := actions[1].Content["parameter"].(string)
+	if gotFallbackAction != "tool" {
+		t.Fatalf("expected empty ToolName fallback 'tool', got %q", gotFallbackAction)
+	}
+	if !strings.HasSuffix(gotTruncParam, "...") || utf8.RuneCountInString(gotTruncParam) > 203 {
+		t.Fatalf("expected truncated parameter <= 203 runes ending in '...', got %d runes: %q", utf8.RuneCountInString(gotTruncParam), gotTruncParam)
 	}
 	if finalResp != "All done!" {
 		t.Fatalf("final response = %q, want 'All done!' (activities=%+v)", finalResp, acts)
@@ -314,8 +360,17 @@ func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
 	if seenEnv["FOREGENT_LINEAR_SESSION_ID"] != sessID {
 		t.Fatalf("expected FOREGENT_LINEAR_SESSION_ID=%q, got %q", sessID, seenEnv["FOREGENT_LINEAR_SESSION_ID"])
 	}
-	if !strings.Contains(seenPrompt, "JIM-10") || !strings.Contains(seenPrompt, "FOREGENT.md") || !strings.Contains(seenPrompt, "foregent worker activity") {
-		t.Fatalf("prompt missing expected sections: %s", seenPrompt)
+	for _, want := range []string{
+		"JIM-10",
+		"FOREGENT.md",
+		"foregent worker activity",
+		"foregent worker plan",
+		"file://",
+		"https://github.com/<owner>/<repo>/blob/<ref>/<path>",
+	} {
+		if !strings.Contains(seenPrompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, seenPrompt)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(seenWorkDir, "README.md")); err != nil {
 		t.Fatalf("worktree missing README.md: %v", err)
@@ -326,6 +381,11 @@ func TestE2E_ElicitationNotClobberedOnTurnDone(t *testing.T) {
 	var env *e2eEnv
 	var turnCount int
 	var mu sync.Mutex
+	wantPlan := []linear.PlanEntry{
+		{Content: "Orient issue", Status: linear.PlanStatusCompleted},
+		{Content: "Ask clarifying question", Status: linear.PlanStatusInProgress},
+		{Content: "Implement answer", Status: linear.PlanStatusPending},
+	}
 	fh := &fakeHarness{
 		name: "agy",
 		run: func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) *fakeHandle {
@@ -338,12 +398,36 @@ func TestE2E_ElicitationNotClobberedOnTurnDone(t *testing.T) {
 					if n == 2 {
 						return harness.RunResult{HarnessSessionID: "t-elicit", FinalText: "Applied option A."}, nil
 					}
+					sessID := req.Env["FOREGENT_LINEAR_SESSION_ID"]
+
+					// Emit an EventActionStart before elicitation and wait until it lands
+					// in the simulator so we deterministically exercise both pre- and post-elicitation actions.
+					emit(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "before_elicit", Parameter: "README.md"})
+					waitCtx, cancelWait := context.WithTimeout(ctx, 3*time.Second)
+					_, err := env.sim.WaitForActivity(waitCtx, sessID, func(list []sim.RecordedActivity) bool {
+						for _, a := range list {
+							if a.Content["type"] == "action" && a.Content["action"] == "before_elicit" {
+								return true
+							}
+						}
+						return false
+					})
+					cancelWait()
+					if err != nil {
+						return harness.RunResult{}, err
+					}
+
+					// Exercise UpdateAgentSessionPlan against the simulator.
+					if err := linear.UpdateAgentSessionPlan(ctx, env.sim.URL(), req.Env["LINEAR_API_TOKEN"], sessID, wantPlan, nil); err != nil {
+						return harness.RunResult{}, err
+					}
+
 					// Simulate the lead agent calling `foregent worker activity elicitation` directly.
 					payload, _ := json.Marshal(map[string]any{
 						"query": `mutation CreateAgentActivity($input: AgentActivityCreateInput!) { agentActivityCreate(input: $input) { success agentActivity { id } } }`,
 						"variables": map[string]any{
 							"input": map[string]any{
-								"agentSessionId": req.Env["FOREGENT_LINEAR_SESSION_ID"],
+								"agentSessionId": sessID,
 								"content":        map[string]any{"type": "elicitation", "body": "Which option should I pick?"},
 							},
 						},
@@ -362,6 +446,9 @@ func TestE2E_ElicitationNotClobberedOnTurnDone(t *testing.T) {
 					if resp.StatusCode != http.StatusOK {
 						t.Errorf("direct elicitation HTTP status = %d", resp.StatusCode)
 					}
+
+					// Emit a late EventActionStart AFTER elicitation; must be skipped while awaitingInput.
+					emit(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "late_after_elicit", Parameter: "ignored"})
 					return harness.RunResult{HarnessSessionID: "t-elicit", FinalText: "Waiting for your answer."}, nil
 				},
 			}
@@ -377,13 +464,23 @@ func TestE2E_ElicitationNotClobberedOnTurnDone(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	// Wait deterministically for turn_done's AgentSessionStatus check to run.
-	if _, err := env.sim.WaitForStatusCheck(ctx, sessID, 1); err != nil {
-		t.Fatalf("expected AgentSessionStatus check on turn_done: %v", err)
+	// Wait deterministically for all 3 AgentSessionStatus checks:
+	// 1. pre-elicitation EventActionStart (active -> posted)
+	// 2. late post-elicitation EventActionStart (awaitingInput -> skipped)
+	// 3. turn_done response (awaitingInput -> skipped)
+	if _, err := env.sim.WaitForStatusCheck(ctx, sessID, 3); err != nil {
+		t.Fatalf("expected 3 AgentSessionStatus checks (pre-action, late-action, turn_done): %v", err)
 	}
 	acts := env.sim.Activities(sessID)
+	sawBeforeAction := false
 	sawElicit := false
 	for _, a := range acts {
+		if a.Content["type"] == "action" && a.Content["action"] == "before_elicit" {
+			sawBeforeAction = true
+		}
+		if a.Content["type"] == "action" && a.Content["action"] == "late_after_elicit" {
+			t.Fatalf("expected late EventActionStart not to clobber elicitation, got activities=%+v", acts)
+		}
 		if a.Content["type"] == "elicitation" {
 			sawElicit = true
 		}
@@ -391,8 +488,13 @@ func TestE2E_ElicitationNotClobberedOnTurnDone(t *testing.T) {
 			t.Fatalf("expected turn_done not to clobber elicitation with response, got activities=%+v", acts)
 		}
 	}
-	if !sawElicit {
-		t.Fatalf("expected elicitation activity before turn_done check, got %+v", acts)
+	if !sawBeforeAction || !sawElicit {
+		t.Fatalf("expected before_elicit action (%v) and elicitation (%v), got %+v", sawBeforeAction, sawElicit, acts)
+	}
+
+	plans := env.sim.PlanUpdates(sessID)
+	if len(plans) != 1 || !reflect.DeepEqual(plans[0].Entries, wantPlan) {
+		t.Fatalf("recorded plan updates = %+v, want 1 update with %+v", plans, wantPlan)
 	}
 
 	// Follow-up human reply transitions status back to active; turn 2 MUST post response.

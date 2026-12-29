@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/jimpo/foregent/internal/config"
+	"github.com/jimpo/foregent/internal/harness"
 	"github.com/jimpo/foregent/internal/linear"
 	"github.com/jimpo/foregent/internal/protocol"
 )
@@ -27,6 +28,7 @@ const (
 	wsWriteTimeout        = 10 * time.Second
 	wsPingInterval        = 20 * time.Second
 	registerTimeout       = 15 * time.Second
+	maxActionParamRunes   = 200
 )
 
 // knownHarnesses lists built-in Harness names so typos like [harness=typo] fail
@@ -820,11 +822,34 @@ func (c *Coordinator) handleTurnEventLocked(workerID string, ev protocol.TurnEve
 	input.AgentSessionID = ev.LinearSessionID
 
 	switch ev.Kind {
+	case protocol.EventActionStart:
+		// Drop tool starts for `foregent worker activity` commands themselves so
+		// posting an elicitation never races with an ephemeral action for that command.
+		if strings.Contains(ev.Parameter, "foregent worker activity") {
+			c.sendAckLocked(workerID, ev.TurnID, ev.Seq)
+			return
+		}
+		action := strings.TrimSpace(ev.ToolName)
+		if action == "" {
+			action = "tool"
+		}
+		input.Ephemeral = boolPtr(true)
+		input.Content = map[string]any{
+			"type":      "action",
+			"action":    action,
+			"parameter": harness.Truncate(ev.Parameter, maxActionParamRunes),
+		}
+		c.inflightSeqs[key] = false
+		c.streamer.EnqueueIfNotAwaitingInput(input, func() {
+			c.ackInflight(workerID, key)
+		})
+		return
 	case protocol.EventError:
 		input.Content = map[string]any{"type": "error", "body": ev.Body}
 	default:
-		// Raw thought and tool action events are intentionally not mirrored to
-		// Linear; the lead agent posts concise milestones via `foregent worker activity`.
+		// EventActionEnd and raw EventThought are intentionally dropped (acked
+		// immediately) while EventActionStart streams ephemerally; the lead agent
+		// posts concise milestones via `foregent worker activity`.
 		// Already holding c.mu: use sendAckLocked to avoid re-entrant deadlock!
 		c.sendAckLocked(workerID, ev.TurnID, ev.Seq)
 		return

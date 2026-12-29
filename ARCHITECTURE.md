@@ -135,16 +135,18 @@ Foregent V3 distills practical lessons from running Foregent V2 alongside altern
 
 ### 5.3 Linear Activity Streaming
 
-The Coordinator owns lifecycle activities (initial acknowledgment, repo `select` elicitation, queued/offline notices, stop/crash fallbacks, and the final `response`/`error` on `turn_done`), while the lead agent posts concise milestone `thought`/`elicitation` updates directly via `foregent worker activity` (`FOREGENT_LINEAR_SESSION_ID` + `LINEAR_API_TOKEN`). Raw Harness `thought`, `action_start`, and `action_end` events are **not** mirrored to Linear (they are still acked so Workers drain unacked buffers, and full raw JSONL logs stay on disk in `<work_root>/logs/`).
+The Coordinator owns lifecycle activities (initial acknowledgment, repo `select` elicitation, queued/offline notices, ephemeral tool-start `action` indicators, stop/crash fallbacks, and the final `response`/`error` on `turn_done`), while the lead agent updates Linear's native `AgentSession` checklist via `foregent worker plan` (`agentSessionUpdate`) and posts concise milestone `thought`/`elicitation` updates via `foregent worker activity` (`FOREGENT_LINEAR_SESSION_ID` + `LINEAR_API_TOKEN`). Harness `action_start` events stream as best-effort coalesced ephemeral `action` activities (with parameters truncated to 200 runes, dropping `foregent worker activity` command invocations themselves and dropping queued ephemeral items when a durable activity arrives), whereas raw Harness `thought` and `action_end` events are **not** mirrored to Linear (they are still acked so Workers drain unacked buffers, and full raw JSONL logs stay on disk in `<work_root>/logs/`).
 
-Before posting a normal-completion `response` on `turn_done`, the Coordinator checks `agentSession.status` in Linear on the Session's serialized drain goroutine and skips posting if the Session is already `awaitingInput` (so an agent-posted `elicitation` is never clobbered):
+Before posting an ephemeral `action_start` or a normal-completion `response` on `turn_done`, the Coordinator checks `agentSession.status` and the latest non-ephemeral activity in Linear on the Session's serialized drain goroutine and skips posting if the Session is awaiting input (so an agent-posted `elicitation` is never clobbered even if an in-flight ephemeral action raced with it; if the status check fails, ephemeral actions are skipped while final `response` falls back to posting):
 
-| Source | Linear `AgentActivity` |
+| Source | Linear `AgentActivity` / `AgentSession` |
 |---|---|
 | Queued / Starting / Offline | `thought` (`ephemeral: true`) |
+| Lead agent via `foregent worker plan` | `agentSessionUpdate` (`plan` checklist) |
 | Lead agent via `foregent worker activity` | `thought` (optional `ephemeral`), `elicitation`, `error` |
-| `turn_event` (`thought` / `action_start` / `action_end`) | Acked and dropped (logged locally in Worker JSONL) |
-| `turn_done` (`completed`) with `final_text` | `response` (skipped if Session status is `awaitingInput`) |
+| `turn_event` (`action_start`) | `action` (`ephemeral: true`, coalesced; skipped if `awaitingInput`) |
+| `turn_event` (`thought` / `action_end`) | Acked and dropped (logged locally in Worker JSONL) |
+| `turn_done` (`completed`) with `final_text` | `response` (skipped if the Session is awaiting input) |
 | `turn_done` (`interrupted`, e.g., `stop`) | `response` (`Stopped.`) |
 | `error` / `turn_done` (`failed`) | `error` |
 | Ambiguous Repo routing | `elicitation` (`signal: select`, `options: [...]`) |
@@ -251,11 +253,11 @@ Each adapter is backed by an opt-in contract test (`//go:build contract`) agains
 
 - **No mutation of `~/.claude/skills` or `~/.agents/skills`:** Worker boxes managed with Nix Home Manager often mount skill directories as read-only Nix store symlinks. Foregent never writes into user skill directories.
 - **Initial Turn prompt:** The Coordinator assembles a compact, uniform prompt containing:
-  1. `<foregent_instructions>` — minimal lifecycle rules: read `FOREGENT.md` first (which wins over defaults), follow the `implement` skill if available and use `foregent worker activity` for concise milestone updates (never `response`), maintain linear rebase-based history on the issue branch, land per `merge_policy` (`pr` vs. `direct-push`, rebasing onto `base_branch`), reply where humans wrote (`gh` for PR threads, `linearis` for Linear discussions), use `linearis issues create --team <TEAM> --parent-ticket <PARENT> --delegate "$FOREGENT_LINEAR_USER_ID"` for sub-issues, and never leak credentials.
+  1. `<foregent_instructions>` — minimal lifecycle rules: read `FOREGENT.md` first (which wins over defaults), follow the `implement` skill if available, publish/update a 3–6 step checklist with `foregent worker plan` (owned by the lead agent only) and use `foregent worker activity` for concise milestone updates (never `response`), maintain linear rebase-based history on the issue branch, land per `merge_policy` (`pr` vs. `direct-push`, rebasing onto `base_branch`), reply where humans wrote (`gh` for PR threads, `linearis` for Linear discussions), use `linearis issues create --team <TEAM> --parent-ticket <PARENT> --delegate "$FOREGENT_LINEAR_USER_ID"` for sub-issues, never emit `file://` links or local worktree paths (use full GitHub blob URLs `https://github.com/<owner>/<repo>/blob/<ref>/<path>` instead), and never leak credentials.
   2. `<repo_context>` — Repo name, GitHub slug, `default_branch`, `merge_policy`, `branch_name`, `base_branch`.
   3. `<linear_issue>` — pre-hydrated snapshot (identifier, team key, title, description, state, labels, URL, parent/children, recent threaded comments, attachment URLs, Linear workspace/team `guidance`, and trigger type: delegated vs. `@mention` + triggering comment).
 - **Follow-up / Wake prompts:** Minimal structured payload naming `Source` (Linear reply, GitHub PR review/comment, GitHub CI failure, `default_branch` conflict, sub-issue closed, or Issue edit), `Actor`, `Link`, and content.
-- **Turn environment:** Inherits Worker environment (`SCCACHE_DIR`, `RUSTC_WRAPPER`, Harness auth) plus per-Turn overrides from the Coordinator: `LINEAR_API_TOKEN="Bearer <app_token>"` (which `linearis` and `foregent worker activity` pass verbatim for GraphQL calls; signed attachment URLs are preferred for downloads because `linearis files download` prepends `Bearer `), `FOREGENT_LINEAR_USER_ID` (the app's `viewer.id`), `FOREGENT_LINEAR_SESSION_ID` (the active Linear `AgentSession` ID), `GITHUB_TOKEN` (per-owner GitHub App installation token with 45–60 min runway), and git commit identity (`GIT_AUTHOR_NAME`, `GIT_COMMITTER_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_EMAIL` set from the App's `<slug>[bot]` and `<user_id>+<slug>[bot]@users.noreply.github.com`). The Worker also appends a `GIT_CONFIG_*` `http.https://github.com/.extraHeader` entry for `GITHUB_TOKEN` so both `git push`/`git fetch` and `gh` authenticate automatically without host-level git credentials.
+- **Turn environment:** Inherits Worker environment (`SCCACHE_DIR`, `RUSTC_WRAPPER`, Harness auth) plus per-Turn overrides from the Coordinator: `LINEAR_API_TOKEN="Bearer <app_token>"` (which `linearis`, `foregent worker activity`, and `foregent worker plan` pass verbatim for GraphQL calls; signed attachment URLs are preferred for downloads because `linearis files download` prepends `Bearer `), `FOREGENT_LINEAR_USER_ID` (the app's `viewer.id`), `FOREGENT_LINEAR_SESSION_ID` (the active Linear `AgentSession` ID), `GITHUB_TOKEN` (per-owner GitHub App installation token with 45–60 min runway), and git commit identity (`GIT_AUTHOR_NAME`, `GIT_COMMITTER_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_EMAIL` set from the App's `<slug>[bot]` and `<user_id>+<slug>[bot]@users.noreply.github.com`). The Worker also appends a `GIT_CONFIG_*` `http.https://github.com/.extraHeader` entry for `GITHUB_TOKEN` so both `git push`/`git fetch` and `gh` authenticate automatically without host-level git credentials.
 
 ---
 
@@ -267,6 +269,7 @@ Single production Go binary (`foregent`):
 - `foregent coordinator --config /etc/foregent/config.toml`
 - `foregent worker --coordinator wss://... --work-root ~/.foregent --max-concurrent-runs 3 [--tags devbox,rust]`
 - `foregent worker activity [--ephemeral] <thought|elicitation|error> [body]`
+- `foregent worker plan (--done|--in-progress|--pending|--canceled <step>)... | -`
 
 Plus a separate dev/test CLI (`cmd/foregent-sim`) not bundled in the production binary.
 

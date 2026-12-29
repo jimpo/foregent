@@ -61,6 +61,13 @@ type RecordedActivity struct {
 	Timestamp      time.Time      `json:"timestamp"`
 }
 
+// RecordedPlanUpdate is one agentSessionUpdate plan mutation received by the simulator.
+type RecordedPlanUpdate struct {
+	AgentSessionID string             `json:"agentSessionId"`
+	Entries        []linear.PlanEntry `json:"entries"`
+	Timestamp      time.Time          `json:"timestamp"`
+}
+
 // CreateIssueOpts configures a simulated Linear Issue.
 type CreateIssueOpts struct {
 	Identifier  string
@@ -101,6 +108,7 @@ type Sim struct {
 	issuesByID   map[string]*simIssue // keyed by UUID
 	sessions     map[string]*simSession
 	activities   map[string][]RecordedActivity
+	planUpdates  map[string][]RecordedPlanUpdate
 	statusChecks map[string]int
 	notifyCh     chan struct{}
 
@@ -156,6 +164,7 @@ func New(linearSecret, githubSecret string) *Sim {
 		issuesByID:             make(map[string]*simIssue),
 		sessions:               make(map[string]*simSession),
 		activities:             make(map[string][]RecordedActivity),
+		planUpdates:            make(map[string][]RecordedPlanUpdate),
 		statusChecks:           make(map[string]int),
 		notifyCh:               make(chan struct{}),
 		ghInstallations: map[string]int64{
@@ -618,6 +627,21 @@ func (s *Sim) Activities(sessionID string) []RecordedActivity {
 	return out
 }
 
+// PlanUpdates returns a deep copy of all recorded Linear AgentSession plan updates for sessionID.
+func (s *Sim) PlanUpdates(sessionID string) []RecordedPlanUpdate {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list := s.planUpdates[sessionID]
+	out := make([]RecordedPlanUpdate, len(list))
+	for i, u := range list {
+		entries := make([]linear.PlanEntry, len(u.Entries))
+		copy(entries, u.Entries)
+		u.Entries = entries
+		out[i] = u
+	}
+	return out
+}
+
 // WaitForActivity blocks until predicate returns true for sessionID's activities or ctx ends.
 func (s *Sim) WaitForActivity(ctx context.Context, sessionID string, pred func([]RecordedActivity) bool) ([]RecordedActivity, error) {
 	for {
@@ -865,6 +889,7 @@ func (s *Sim) handleGraphQL(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		_, exists := s.sessions[id]
 		status := "active"
+		var recentNodes []map[string]any
 		if exists {
 			acts := s.activities[id]
 			if len(acts) > 0 {
@@ -877,6 +902,17 @@ func (s *Sim) handleGraphQL(w http.ResponseWriter, r *http.Request) {
 					status = "error"
 				}
 			}
+			// Return up to 10 most recent activities newest-first, matching Linear's
+			// agentSession.activities(first: 10) ordering.
+			for i := len(acts) - 1; i >= 0 && len(recentNodes) < 10; i-- {
+				a := acts[i]
+				ephem := a.Ephemeral != nil && *a.Ephemeral
+				tp, _ := a.Content["type"].(string)
+				recentNodes = append(recentNodes, map[string]any{
+					"ephemeral": ephem,
+					"content":   map[string]any{"__typename": simActivityTypename(tp)},
+				})
+			}
 			s.statusChecks[id]++
 			s.notifyLocked()
 		}
@@ -888,7 +924,14 @@ func (s *Sim) handleGraphQL(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"data": map[string]any{"agentSession": map[string]any{"status": status}},
+			"data": map[string]any{
+				"agentSession": map[string]any{
+					"status": status,
+					"activities": map[string]any{
+						"nodes": recentNodes,
+					},
+				},
+			},
 		})
 	case strings.Contains(body.Query, "agentActivityCreate"):
 		rawIn, _ := json.Marshal(body.Variables["input"])
@@ -916,8 +959,64 @@ func (s *Sim) handleGraphQL(w http.ResponseWriter, r *http.Request) {
 				},
 			},
 		})
+	case strings.Contains(body.Query, "agentSessionUpdate"):
+		id, _ := body.Variables["id"].(string)
+		var input struct {
+			Plan []linear.PlanEntry `json:"plan"`
+		}
+		if rawIn, err := json.Marshal(body.Variables["input"]); err == nil {
+			_ = json.Unmarshal(rawIn, &input)
+		}
+		if strings.TrimSpace(id) == "" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errors": []map[string]any{{"message": "agentSessionUpdate requires non-empty id"}},
+			})
+			return
+		}
+		if err := linear.ValidatePlanEntries(input.Plan); err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errors": []map[string]any{{"message": err.Error()}},
+			})
+			return
+		}
+		entries := make([]linear.PlanEntry, len(input.Plan))
+		copy(entries, input.Plan)
+		s.mu.Lock()
+		s.planUpdates[id] = append(s.planUpdates[id], RecordedPlanUpdate{
+			AgentSessionID: id,
+			Entries:        entries,
+			Timestamp:      time.Now().UTC(),
+		})
+		s.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"agentSessionUpdate": map[string]any{
+					"success":      true,
+					"agentSession": map[string]any{"id": id},
+				},
+			},
+		})
 	default:
 		http.Error(w, "unsupported graphql query", http.StatusBadRequest)
+	}
+}
+
+func simActivityTypename(actType string) string {
+	switch actType {
+	case "thought":
+		return "AgentActivityThoughtContent"
+	case "action":
+		return "AgentActivityActionContent"
+	case "response":
+		return "AgentActivityResponseContent"
+	case "prompt":
+		return "AgentActivityPromptContent"
+	case "error":
+		return "AgentActivityErrorContent"
+	case "elicitation":
+		return "AgentActivityElicitationContent"
+	default:
+		return ""
 	}
 }
 

@@ -170,6 +170,26 @@ func TestStreamerEnqueueIfNotAwaitingInput(t *testing.T) {
 		}
 	})
 
+	t.Run("skips ephemeral on persistent status error and runs onDone", func(t *testing.T) {
+		p := &statusRecordingPoster{
+			statusFn: func(context.Context, string) (string, error) {
+				return "", &linear.HTTPError{StatusCode: 400, Body: "linear graphql error: boom"}
+			},
+		}
+		s := coordinator.NewSessionStreamer(p, nil)
+		ephem := true
+		acked := false
+		s.EnqueueIfNotAwaitingInput(linear.ActivityInput{
+			AgentSessionID: "s1",
+			Ephemeral:      &ephem,
+			Content:        map[string]any{"type": "action", "action": "read_file", "parameter": "README.md"},
+		}, func() { acked = true })
+		s.Flush(ctx, "s1")
+		if !acked || len(p.order) != 0 {
+			t.Fatalf("acked=%v posted=%v, want acked=true posted=[]", acked, p.order)
+		}
+	})
+
 	t.Run("posts for non-checker poster", func(t *testing.T) {
 		p := &recordingPoster{}
 		s := coordinator.NewSessionStreamer(p, nil)
@@ -182,6 +202,176 @@ func TestStreamerEnqueueIfNotAwaitingInput(t *testing.T) {
 			t.Fatalf("posted=%v, want [response]", p.order)
 		}
 	})
+
+	t.Run("non-ephemeral drops queued ephemeral items and runs their onDone", func(t *testing.T) {
+		gate := make(chan struct{})
+		inFlight := make(chan struct{})
+		p := &gatedPoster{inFlight: inFlight, gate: gate}
+		s := coordinator.NewSessionStreamer(p, nil)
+		ephem := true
+		var acked []string
+		var mu sync.Mutex
+		ack := func(name string) func() {
+			return func() {
+				mu.Lock()
+				acked = append(acked, name)
+				mu.Unlock()
+			}
+		}
+		// Item 1 blocks the drain goroutine so items 2 and 3 sit queued.
+		s.Enqueue(linear.ActivityInput{AgentSessionID: "s1", Ephemeral: &ephem, Content: map[string]any{"type": "action", "action": "first"}}, ack("first"))
+		<-inFlight
+		s.Enqueue(linear.ActivityInput{AgentSessionID: "s1", Ephemeral: &ephem, Content: map[string]any{"type": "action", "action": "stale1"}}, ack("stale1"))
+		s.Enqueue(linear.ActivityInput{AgentSessionID: "s1", Ephemeral: &ephem, Content: map[string]any{"type": "action", "action": "stale2"}}, ack("stale2"))
+		s.Enqueue(linear.ActivityInput{AgentSessionID: "s1", Content: map[string]any{"type": "response", "body": "done"}}, ack("resp"))
+		close(gate)
+		s.Flush(ctx, "s1")
+
+		if len(p.posted) != 2 || p.posted[0] != "action" || p.posted[1] != "response" {
+			t.Fatalf("posted = %v, want [action response]", p.posted)
+		}
+		if len(acked) != 4 {
+			t.Fatalf("acked = %v, want all 4 callbacks run", acked)
+		}
+	})
+
+	t.Run("ephemeral does not retry on 502", func(t *testing.T) {
+		var statusCalls, postCalls int
+		p := &countingErrPoster{
+			statusFn: func(context.Context, string) (string, error) {
+				statusCalls++
+				return "active", nil
+			},
+			postFn: func(context.Context, linear.ActivityInput) (string, error) {
+				postCalls++
+				return "", &linear.HTTPError{StatusCode: 502, Body: "bad gateway"}
+			},
+		}
+		s := coordinator.NewSessionStreamer(p, nil)
+		ephem := true
+		s.EnqueueIfNotAwaitingInput(linear.ActivityInput{
+			AgentSessionID: "s1",
+			Ephemeral:      &ephem,
+			Content:        map[string]any{"type": "action", "action": "read", "parameter": "a"},
+		}, nil)
+		s.Flush(ctx, "s1")
+		if statusCalls != 1 || postCalls != 1 {
+			t.Fatalf("statusCalls=%d postCalls=%d, want 1 and 1", statusCalls, postCalls)
+		}
+	})
+
+	t.Run("elicitation stored between action status check and action post still blocks response", func(t *testing.T) {
+		// Reproduces the exact race where:
+		// 1. Ephemeral action's AgentSessionStatus sees "active".
+		// 2. Agent posts elicitation directly before the ephemeral action posts.
+		// 3. Ephemeral action lands AFTER elicitation (flipping sim status to active).
+		// 4. turn_done response checks AgentSessionStatus (which inspects latest
+		//    non-ephemeral activity -> still "awaitingInput") and skips response!
+		s := sim.New("lin-sec", "gh-sec")
+		defer s.Close()
+		s.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-99", Title: "Race"})
+		// Register session in sim (webhook delivery error is ignored since no Coordinator is attached).
+		s.CoordinatorURL = "http://127.0.0.1:0"
+		sessID, _ := s.DelegateIssue("JIM-99")
+
+		// Use the real linear.Client wired to sim, wrapped only to inject the elicitation
+		// between status check #1 and action post #1.
+		tp := linear.NewTokenProvider(s.URL(), "cid", "csec", nil)
+		lc := linear.NewClient(s.URL(), tp, nil)
+		var injected bool
+		racer := &racePoster{
+			client: lc,
+			onStatusReturn: func(ctx context.Context, sid string) {
+				if injected {
+					return
+				}
+				injected = true
+				tok, err := lc.BearerToken(ctx)
+				if err != nil {
+					t.Errorf("BearerToken: %v", err)
+					return
+				}
+				_, err = linear.PostAgentActivity(ctx, s.URL(), "Bearer "+tok, linear.ActivityInput{
+					AgentSessionID: sid,
+					Content:        map[string]any{"type": "elicitation", "body": "Which DB?"},
+				}, nil)
+				if err != nil {
+					t.Errorf("inject elicitation: %v", err)
+				}
+			},
+		}
+
+		streamer := coordinator.NewSessionStreamer(racer, nil)
+		ephem := true
+		streamer.EnqueueIfNotAwaitingInput(linear.ActivityInput{
+			AgentSessionID: sessID,
+			Ephemeral:      &ephem,
+			Content:        map[string]any{"type": "action", "action": "run_command", "parameter": "ls"},
+		}, nil)
+		// Wait until the racing action has landed after the injected elicitation,
+		// then enqueue turn_done's response.
+		streamer.Flush(ctx, sessID)
+		streamer.EnqueueIfNotAwaitingInput(linear.ActivityInput{
+			AgentSessionID: sessID,
+			Content:        map[string]any{"type": "response", "body": "Should be skipped"},
+		}, nil)
+		streamer.Flush(ctx, sessID)
+
+		acts := s.Activities(sessID)
+		if len(acts) != 2 || acts[0].Content["type"] != "elicitation" || acts[1].Content["type"] != "action" {
+			t.Fatalf("expected [elicitation, action] with NO response, got %+v", acts)
+		}
+	})
+}
+
+type gatedPoster struct {
+	mu       sync.Mutex
+	inFlight chan struct{}
+	gate     chan struct{}
+	once     sync.Once
+	posted   []string
+}
+
+func (p *gatedPoster) CreateAgentActivity(_ context.Context, in linear.ActivityInput) (string, error) {
+	p.once.Do(func() {
+		close(p.inFlight)
+		<-p.gate
+	})
+	p.mu.Lock()
+	tp, _ := in.Content["type"].(string)
+	p.posted = append(p.posted, tp)
+	p.mu.Unlock()
+	return "id", nil
+}
+
+type countingErrPoster struct {
+	statusFn func(context.Context, string) (string, error)
+	postFn   func(context.Context, linear.ActivityInput) (string, error)
+}
+
+func (p *countingErrPoster) AgentSessionStatus(ctx context.Context, sessionID string) (string, error) {
+	return p.statusFn(ctx, sessionID)
+}
+
+func (p *countingErrPoster) CreateAgentActivity(ctx context.Context, in linear.ActivityInput) (string, error) {
+	return p.postFn(ctx, in)
+}
+
+type racePoster struct {
+	client         *linear.Client
+	onStatusReturn func(ctx context.Context, sessionID string)
+}
+
+func (p *racePoster) AgentSessionStatus(ctx context.Context, sessionID string) (string, error) {
+	status, err := p.client.AgentSessionStatus(ctx, sessionID)
+	if err == nil && p.onStatusReturn != nil {
+		p.onStatusReturn(ctx, sessionID)
+	}
+	return status, err
+}
+
+func (p *racePoster) CreateAgentActivity(ctx context.Context, in linear.ActivityInput) (string, error) {
+	return p.client.CreateAgentActivity(ctx, in)
 }
 
 func TestE2E_WorktreeLockDoesNotHeadOfLineBlockOtherIssues(t *testing.T) {
