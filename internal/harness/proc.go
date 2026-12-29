@@ -3,6 +3,7 @@ package harness
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -122,6 +123,18 @@ func Truncate(s string, maxRunes int) string {
 	}
 	b.WriteString("...")
 	return b.String()
+}
+
+func rawJSONSummary(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	return trimmed
 }
 
 // stdioProc encapsulates the shared subprocess I/O lifecycle across all four

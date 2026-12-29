@@ -352,18 +352,6 @@ func (h *agyHandle) handleStepUpdate(su agyStepFields) {
 	}
 }
 
-func rawJSONSummary(raw json.RawMessage) string {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return ""
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return s
-	}
-	return trimmed
-}
-
 func extractToolError(raw json.RawMessage) string {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
