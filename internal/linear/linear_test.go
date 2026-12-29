@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -177,6 +179,28 @@ func TestClientAgentSessionStatus(t *testing.T) {
 		"s-await": map[string]any{"status": "awaitingInput"},
 		"s-act":   map[string]any{"status": "active"},
 		"s-nil":   nil,
+		// Racing ephemeral action flipped top-level status back to active, but
+		// the latest non-ephemeral activity is still an elicitation.
+		"s-raced": map[string]any{
+			"status": "active",
+			"activities": map[string]any{
+				"nodes": []map[string]any{
+					{"ephemeral": true, "content": map[string]any{"__typename": "AgentActivityActionContent"}},
+					{"ephemeral": false, "content": map[string]any{"__typename": "AgentActivityElicitationContent"}},
+				},
+			},
+		},
+		// A newer non-ephemeral user prompt supersedes an earlier elicitation.
+		"s-prompted": map[string]any{
+			"status": "active",
+			"activities": map[string]any{
+				"nodes": []map[string]any{
+					{"ephemeral": true, "content": map[string]any{"__typename": "AgentActivityActionContent"}},
+					{"ephemeral": false, "content": map[string]any{"__typename": "AgentActivityPromptContent"}},
+					{"ephemeral": false, "content": map[string]any{"__typename": "AgentActivityElicitationContent"}},
+				},
+			},
+		},
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/oauth/token" {
@@ -198,10 +222,165 @@ func TestClientAgentSessionStatus(t *testing.T) {
 	c := NewClient(srv.URL, tp, srv.Client())
 	ctx := context.Background()
 
-	for id, want := range map[string]string{"s-await": "awaitingInput", "s-act": "active", "s-nil": ""} {
+	for id, want := range map[string]string{
+		"s-await":    "awaitingInput",
+		"s-act":      "active",
+		"s-nil":      "",
+		"s-raced":    "awaitingInput",
+		"s-prompted": "active",
+	} {
 		got, err := c.AgentSessionStatus(ctx, id)
 		if err != nil || got != want {
 			t.Fatalf("AgentSessionStatus(%q) = (%q, %v), want (%q, nil)", id, got, err, want)
 		}
+	}
+}
+
+func TestValidatePlanEntries(t *testing.T) {
+	validAll := []PlanEntry{
+		{Content: "Orient codebase", Status: PlanStatusCompleted},
+		{Content: "Implement feature", Status: PlanStatusInProgress},
+		{Content: "Run verification", Status: PlanStatusPending},
+		{Content: "Old approach", Status: PlanStatusCanceled},
+	}
+	if err := ValidatePlanEntries(validAll); err != nil {
+		t.Fatalf("valid entries rejected: %v", err)
+	}
+
+	// Exactly 10,000 multibyte runes should pass.
+	if err := ValidatePlanEntries([]PlanEntry{{Content: strings.Repeat("é", 10000), Status: PlanStatusPending}}); err != nil {
+		t.Fatalf("10000 multibyte runes rejected: %v", err)
+	}
+
+	tooMany := make([]PlanEntry, 101)
+	for i := range tooMany {
+		tooMany[i] = PlanEntry{Content: "step", Status: PlanStatusPending}
+	}
+
+	badCases := []struct {
+		name    string
+		entries []PlanEntry
+	}{
+		{"empty nil", nil},
+		{"empty slice", []PlanEntry{}},
+		{"too many entries", tooMany},
+		{"empty content", []PlanEntry{{Content: "", Status: PlanStatusPending}}},
+		{"whitespace content", []PlanEntry{{Content: "   \t\n ", Status: PlanStatusPending}}},
+		{"over 10000 runes", []PlanEntry{{Content: strings.Repeat("é", 10001), Status: PlanStatusPending}}},
+		{"invalid status", []PlanEntry{{Content: "Step", Status: "done"}}},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidatePlanEntries(tc.entries); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestUpdateAgentSessionPlan(t *testing.T) {
+	var calls atomic.Int32
+	var gotAuth string
+	var gotID string
+	var gotPlan []PlanEntry
+	var mode string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		gotAuth = r.Header.Get("Authorization")
+		var req struct {
+			Query     string `json:"query"`
+			Variables struct {
+				ID    string `json:"id"`
+				Input struct {
+					Plan []PlanEntry `json:"plan"`
+				} `json:"input"`
+			} `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		gotID = req.Variables.ID
+		gotPlan = req.Variables.Input.Plan
+
+		switch mode {
+		case "gql_error":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errors": []map[string]any{{"message": "invalid plan"}},
+			})
+		case "success_false":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"agentSessionUpdate": map[string]any{"success": false},
+				},
+			})
+		case "http_error":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("bad request"))
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"agentSessionUpdate": map[string]any{
+						"success":      true,
+						"agentSession": map[string]any{"id": gotID},
+					},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	entries := []PlanEntry{
+		{Content: "Orient", Status: PlanStatusCompleted},
+		{Content: "Code", Status: PlanStatusInProgress},
+		{Content: "Verify", Status: PlanStatusPending},
+	}
+
+	// Pre-request validation fails with 0 HTTP calls.
+	if err := UpdateAgentSessionPlan(ctx, srv.URL, "Bearer tok", "   ", entries, srv.Client()); err == nil {
+		t.Fatal("expected error for empty sessionID")
+	}
+	if err := UpdateAgentSessionPlan(ctx, srv.URL, "Bearer tok", "sess-1", nil, srv.Client()); err == nil {
+		t.Fatal("expected error for empty plan entries")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 HTTP calls on validation failures, got %d", calls.Load())
+	}
+
+	// Happy path verifies verbatim Authorization and exact variables.
+	mode = "ok"
+	if err := UpdateAgentSessionPlan(ctx, srv.URL+"/", "lin_api_raw_key", " sess-42 ", entries, srv.Client()); err != nil {
+		t.Fatalf("UpdateAgentSessionPlan failed: %v", err)
+	}
+	if gotAuth != "lin_api_raw_key" {
+		t.Fatalf("Authorization = %q, want verbatim lin_api_raw_key", gotAuth)
+	}
+	if gotID != "sess-42" {
+		t.Fatalf("variables.id = %q, want sess-42", gotID)
+	}
+	if !reflect.DeepEqual(gotPlan, entries) {
+		t.Fatalf("variables.input.plan = %+v, want %+v", gotPlan, entries)
+	}
+
+	// GraphQL error is non-retryable.
+	mode = "gql_error"
+	err := UpdateAgentSessionPlan(ctx, srv.URL, "Bearer tok", "sess-42", entries, srv.Client())
+	if err == nil || !strings.Contains(err.Error(), "linear graphql error: invalid plan") || IsRetryable(err) {
+		t.Fatalf("unexpected graphql error: %v (retryable=%v)", err, IsRetryable(err))
+	}
+
+	// success=false is non-retryable.
+	mode = "success_false"
+	err = UpdateAgentSessionPlan(ctx, srv.URL, "Bearer tok", "sess-42", entries, srv.Client())
+	if err == nil || !strings.Contains(err.Error(), "returned success=false") || IsRetryable(err) {
+		t.Fatalf("unexpected success=false error: %v (retryable=%v)", err, IsRetryable(err))
+	}
+
+	// Non-200 HTTP returns *HTTPError.
+	mode = "http_error"
+	err = UpdateAgentSessionPlan(ctx, srv.URL, "Bearer tok", "sess-42", entries, srv.Client())
+	if err == nil || IsRetryable(err) {
+		t.Fatalf("unexpected HTTP 400 error: %v (retryable=%v)", err, IsRetryable(err))
 	}
 }
