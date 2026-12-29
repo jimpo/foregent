@@ -339,7 +339,7 @@ func TestE2E_CrossHarnessRoutingOnSameWorker(t *testing.T) {
 	s.CoordinatorURL = srv.URL
 
 	workRoot := filepath.Join(tmp, "workroot")
-	gm := worker.NewGitManager(workRoot, "")
+	gm := worker.NewGitManager(workRoot)
 	gm.RepoURLFunc = func(string) string { return bare }
 	wk, err := worker.New(worker.Options{
 		WorkerID:          "multi-wk",

@@ -44,6 +44,12 @@ type turnSeqKey struct {
 	isDone bool
 }
 
+// GitHubAuth mints per-owner GitHub App installation tokens and provides the bot's git identity.
+type GitHubAuth interface {
+	InstallationToken(ctx context.Context, owner string) (string, error)
+	GitIdentity(ctx context.Context) (name, email string, err error)
+}
+
 // Options configures a Coordinator instance.
 type Options struct {
 	Config              *config.Config
@@ -56,6 +62,7 @@ type Options struct {
 	DebounceDelay       time.Duration
 	Logger              *slog.Logger
 	GitHubHandler       http.Handler
+	GitHubAuth          GitHubAuth
 }
 
 // Coordinator is the stateless HTTP/WebSocket hub bridging Linear/GitHub webhooks
@@ -74,6 +81,7 @@ type Coordinator struct {
 	streamer      *SessionStreamer
 	debouncer     *IssueDebouncer
 	githubHandler http.Handler
+	githubAuth    GitHubAuth
 
 	genCounter atomic.Uint64
 
@@ -241,6 +249,7 @@ func New(opts Options) *Coordinator {
 		deduper:          linear.NewDeduper(256),
 		streamer:         NewSessionStreamer(opts.LinearClient, opts.Logger),
 		githubHandler:    opts.GitHubHandler,
+		githubAuth:       opts.GitHubAuth,
 		workers:          make(map[string]*connectedWorker),
 		issues:           make(map[string]*issueState),
 		sessionIndex:     make(map[string]string),
@@ -1817,6 +1826,33 @@ func (c *Coordinator) dispatchStartTurn(workerID string, frame protocol.StartTur
 		}
 		env["LINEAR_API_TOKEN"] = "Bearer " + tok
 		env["FOREGENT_LINEAR_USER_ID"] = uid
+	}
+	if c.githubAuth != nil {
+		owner, _, _ := strings.Cut(frame.RepoSpec.GitHub, "/")
+		ghTok, tokErr := c.githubAuth.InstallationToken(ctx, owner)
+		authorName, authorEmail, idErr := c.githubAuth.GitIdentity(ctx)
+		if tokErr != nil || ghTok == "" || idErr != nil || authorName == "" || authorEmail == "" {
+			errMsg := fmt.Sprintf("Failed to obtain GitHub App credentials for %s: tokenErr=%v identityErr=%v", owner, tokErr, idErr)
+			c.failDispatch(workerID, frame, errMsg)
+			return
+		}
+		env["GITHUB_TOKEN"] = ghTok
+		env["GIT_AUTHOR_NAME"] = authorName
+		env["GIT_COMMITTER_NAME"] = authorName
+		env["GIT_AUTHOR_EMAIL"] = authorEmail
+		env["GIT_COMMITTER_EMAIL"] = authorEmail
+
+		if frame.RepoSpec.Dotfiles != nil && frame.RepoSpec.Dotfiles.Repo != "" {
+			dfOwner, _, _ := strings.Cut(frame.RepoSpec.Dotfiles.Repo, "/")
+			if dfOwner != "" && !strings.EqualFold(dfOwner, owner) {
+				dfTok, dfErr := c.githubAuth.InstallationToken(ctx, dfOwner)
+				if dfErr != nil {
+					c.logger.Warn("failed to obtain GitHub App token for dotfiles owner; cloning without auth", "dotfiles_repo", frame.RepoSpec.Dotfiles.Repo, "err", dfErr)
+				} else {
+					frame.DotfilesToken = dfTok
+				}
+			}
+		}
 	}
 	frame.Env = env
 

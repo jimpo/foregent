@@ -26,7 +26,6 @@ const (
 // and lifecycle hooks under WorkRoot with cancellable per-Repo-clone locking.
 type GitManager struct {
 	WorkRoot        string
-	GitHubToken     string
 	DotlinkBin      string
 	RepoURLFunc     func(slug string) string
 	SetupTimeout    time.Duration
@@ -37,10 +36,9 @@ type GitManager struct {
 }
 
 // NewGitManager creates a GitManager rooted at workRoot.
-func NewGitManager(workRoot, githubToken string) *GitManager {
+func NewGitManager(workRoot string) *GitManager {
 	return &GitManager{
 		WorkRoot:        workRoot,
-		GitHubToken:     githubToken,
 		DotlinkBin:      "dotlink",
 		SetupTimeout:    defaultSetupTimeout,
 		TeardownTimeout: defaultTeardownTimeout,
@@ -123,6 +121,7 @@ func (g *GitManager) EnsureWorktree(
 	spec protocol.RepoSpec,
 	issueKey, branchName, baseBranch string,
 	setupPreviouslyOK bool,
+	ghToken, dotfilesToken string,
 ) (worktreePath string, freshSetup bool, err error) {
 	mainDir := g.MainRepoDir(spec.GitHub)
 	wtDir := g.WorktreeDir(spec.GitHub, issueKey)
@@ -140,15 +139,15 @@ func (g *GitManager) EnsureWorktree(
 		return "", false, err
 	}
 
-	if err := g.ensureCloneLocked(ctx, spec.GitHub, mainDir); err != nil {
+	if err := g.ensureCloneLocked(ctx, spec.GitHub, mainDir, ghToken); err != nil {
 		unlock()
 		return "", false, err
 	}
-	if _, err := g.runGit(ctx, mainDir, "fetch", "origin", "--prune"); err != nil {
+	if _, err := g.runGit(ctx, mainDir, ghToken, "fetch", "origin", "--prune"); err != nil {
 		unlock()
 		return "", false, fmt.Errorf("git fetch origin: %w", err)
 	}
-	_, _ = g.runGit(ctx, mainDir, "worktree", "prune")
+	_, _ = g.runGit(ctx, mainDir, "", "worktree", "prune")
 
 	// Re-check under lock in case setupPreviouslyOK is true or a partial directory remains.
 	if info, statErr := os.Stat(wtDir); statErr == nil && info.IsDir() {
@@ -156,9 +155,9 @@ func (g *GitManager) EnsureWorktree(
 			unlock()
 			return wtDir, false, nil
 		}
-		_, _ = g.runGit(ctx, mainDir, "worktree", "remove", "--force", wtDir)
+		_, _ = g.runGit(ctx, mainDir, "", "worktree", "remove", "--force", wtDir)
 		_ = os.RemoveAll(wtDir)
-		_, _ = g.runGit(ctx, mainDir, "worktree", "prune")
+		_, _ = g.runGit(ctx, mainDir, "", "worktree", "prune")
 	}
 
 	if err := os.MkdirAll(filepath.Dir(wtDir), 0o755); err != nil {
@@ -182,13 +181,13 @@ func (g *GitManager) EnsureWorktree(
 	}
 
 	removeFreshLocked := func() {
-		_, _ = g.runGit(context.Background(), mainDir, "worktree", "remove", "--force", wtDir)
+		_, _ = g.runGit(context.Background(), mainDir, "", "worktree", "remove", "--force", wtDir)
 		_ = os.RemoveAll(wtDir)
-		_, _ = g.runGit(context.Background(), mainDir, "worktree", "prune")
+		_, _ = g.runGit(context.Background(), mainDir, "", "worktree", "prune")
 	}
 
 	if spec.Dotfiles != nil && spec.Dotfiles.Repo != "" {
-		if err := g.applyDotfilesLocked(ctx, mainDir, wtDir, *spec.Dotfiles); err != nil {
+		if err := g.applyDotfilesLocked(ctx, mainDir, wtDir, *spec.Dotfiles, dotfilesToken); err != nil {
 			removeFreshLocked()
 			unlock()
 			return "", false, err
@@ -230,30 +229,30 @@ func (g *GitManager) CleanupWorktree(ctx context.Context, repoGitHub, issueKey, 
 
 	if _, err := os.Stat(wtDir); os.IsNotExist(err) {
 		if _, err := os.Stat(mainDir); err == nil {
-			_, _ = g.runGit(ctx, mainDir, "worktree", "prune")
+			_, _ = g.runGit(ctx, mainDir, "", "worktree", "prune")
 		}
 		return nil
 	}
 
 	if _, err := os.Stat(mainDir); err == nil {
-		if _, err := g.runGit(ctx, mainDir, "worktree", "remove", "--force", wtDir); err != nil {
+		if _, err := g.runGit(ctx, mainDir, "", "worktree", "remove", "--force", wtDir); err != nil {
 			_ = os.RemoveAll(wtDir)
 		}
-		_, _ = g.runGit(ctx, mainDir, "worktree", "prune")
+		_, _ = g.runGit(ctx, mainDir, "", "worktree", "prune")
 	} else {
 		_ = os.RemoveAll(wtDir)
 	}
 	return nil
 }
 
-func (g *GitManager) ensureCloneLocked(ctx context.Context, slug, mainDir string) error {
+func (g *GitManager) ensureCloneLocked(ctx context.Context, slug, mainDir, token string) error {
 	if _, err := os.Stat(filepath.Join(mainDir, ".git")); err == nil {
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(mainDir), 0o755); err != nil {
 		return fmt.Errorf("mkdir repo parent: %w", err)
 	}
-	if _, err := g.runGit(ctx, filepath.Dir(mainDir), "clone", g.repoURL(slug), mainDir); err != nil {
+	if _, err := g.runGit(ctx, filepath.Dir(mainDir), token, "clone", g.repoURL(slug), mainDir); err != nil {
 		return fmt.Errorf("git clone %s: %w", slug, err)
 	}
 	return nil
@@ -265,15 +264,15 @@ func (g *GitManager) addWorktreeLocked(ctx context.Context, mainDir, wtDir, bran
 
 	switch {
 	case localExists:
-		if _, err := g.runGit(ctx, mainDir, "worktree", "add", wtDir, branchName); err != nil {
+		if _, err := g.runGit(ctx, mainDir, "", "worktree", "add", wtDir, branchName); err != nil {
 			return fmt.Errorf("git worktree add %s: %w", branchName, err)
 		}
 		if remoteExists {
-			_, _ = g.runGit(ctx, wtDir, "merge", "--ff-only", "origin/"+branchName)
+			_, _ = g.runGit(ctx, wtDir, "", "merge", "--ff-only", "origin/"+branchName)
 		}
 		return nil
 	case remoteExists:
-		if _, err := g.runGit(ctx, mainDir, "worktree", "add", "-b", branchName, "--track", wtDir, "origin/"+branchName); err != nil {
+		if _, err := g.runGit(ctx, mainDir, "", "worktree", "add", "-b", branchName, "--track", wtDir, "origin/"+branchName); err != nil {
 			return fmt.Errorf("git worktree add tracking origin/%s: %w", branchName, err)
 		}
 		return nil
@@ -286,14 +285,14 @@ func (g *GitManager) addWorktreeLocked(ctx context.Context, mainDir, wtDir, bran
 				startRef = "HEAD"
 			}
 		}
-		if _, err := g.runGit(ctx, mainDir, "worktree", "add", "-b", branchName, wtDir, startRef); err != nil {
+		if _, err := g.runGit(ctx, mainDir, "", "worktree", "add", "-b", branchName, wtDir, startRef); err != nil {
 			return fmt.Errorf("git worktree add -b %s from %s: %w", branchName, startRef, err)
 		}
 		return nil
 	}
 }
 
-func (g *GitManager) applyDotfilesLocked(ctx context.Context, mainDir, wtDir string, df protocol.DotfilesSpec) error {
+func (g *GitManager) applyDotfilesLocked(ctx context.Context, mainDir, wtDir string, df protocol.DotfilesSpec, token string) error {
 	unlock, err := g.acquireRepoLock(ctx, "dotfiles:"+df.Repo)
 	if err != nil {
 		return err
@@ -301,10 +300,10 @@ func (g *GitManager) applyDotfilesLocked(ctx context.Context, mainDir, wtDir str
 	defer unlock()
 
 	dfDir := g.DotfilesDir(df.Repo)
-	if err := g.ensureCloneLocked(ctx, df.Repo, dfDir); err != nil {
+	if err := g.ensureCloneLocked(ctx, df.Repo, dfDir, token); err != nil {
 		return fmt.Errorf("clone dotfiles overlay %s: %w", df.Repo, err)
 	}
-	if _, err := g.runGit(ctx, dfDir, "fetch", "origin", "--prune"); err != nil {
+	if _, err := g.runGit(ctx, dfDir, token, "fetch", "origin", "--prune"); err != nil {
 		return fmt.Errorf("fetch dotfiles overlay %s: %w", df.Repo, err)
 	}
 	targetRef := "origin/HEAD"
@@ -315,7 +314,7 @@ func (g *GitManager) applyDotfilesLocked(ctx context.Context, mainDir, wtDir str
 			targetRef = "origin/master"
 		}
 	}
-	if _, err := g.runGit(ctx, dfDir, "reset", "--hard", targetRef); err != nil {
+	if _, err := g.runGit(ctx, dfDir, "", "reset", "--hard", targetRef); err != nil {
 		return fmt.Errorf("reset dotfiles overlay %s: %w", df.Repo, err)
 	}
 
@@ -371,11 +370,31 @@ func (g *GitManager) runHook(ctx context.Context, dir, script string, timeout ti
 }
 
 func (g *GitManager) refExists(ctx context.Context, dir, ref string) bool {
-	_, err := g.runGit(ctx, dir, "show-ref", "--verify", "--quiet", ref)
+	_, err := g.runGit(ctx, dir, "", "show-ref", "--verify", "--quiet", ref)
 	return err == nil
 }
 
-func (g *GitManager) runGit(ctx context.Context, dir string, args ...string) (string, error) {
+// appendGitHubAuthConfig appends a GIT_CONFIG_* http.extraHeader entry for github.com
+// at the next GIT_CONFIG_COUNT index, preserving any pre-existing GIT_CONFIG_* entries.
+func appendGitHubAuthConfig(overrides map[string]string, ghToken string) {
+	if ghToken == "" {
+		return
+	}
+	idx := 0
+	rawCount := overrides["GIT_CONFIG_COUNT"]
+	if rawCount == "" {
+		rawCount = os.Getenv("GIT_CONFIG_COUNT")
+	}
+	if cur, err := strconv.Atoi(rawCount); err == nil && cur > 0 {
+		idx = cur
+	}
+	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + ghToken))
+	overrides["GIT_CONFIG_COUNT"] = strconv.Itoa(idx + 1)
+	overrides[fmt.Sprintf("GIT_CONFIG_KEY_%d", idx)] = "http.https://github.com/.extraHeader"
+	overrides[fmt.Sprintf("GIT_CONFIG_VALUE_%d", idx)] = "AUTHORIZATION: basic " + basic
+}
+
+func (g *GitManager) runGit(ctx context.Context, dir, token string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	overrides := map[string]string{
@@ -383,15 +402,8 @@ func (g *GitManager) runGit(ctx context.Context, dir string, args ...string) (st
 	}
 	// Append GitHub auth at the next GIT_CONFIG_COUNT index so inherited GIT_CONFIG_*
 	// entries (such as test URL rewrites) are preserved and tokens stay out of argv.
-	if g.GitHubToken != "" && g.RepoURLFunc == nil {
-		idx := 0
-		if cur, err := strconv.Atoi(os.Getenv("GIT_CONFIG_COUNT")); err == nil && cur > 0 {
-			idx = cur
-		}
-		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + g.GitHubToken))
-		overrides["GIT_CONFIG_COUNT"] = strconv.Itoa(idx + 1)
-		overrides[fmt.Sprintf("GIT_CONFIG_KEY_%d", idx)] = "http.https://github.com/.extraHeader"
-		overrides[fmt.Sprintf("GIT_CONFIG_VALUE_%d", idx)] = "AUTHORIZATION: basic " + basic
+	if token != "" && g.RepoURLFunc == nil {
+		appendGitHubAuthConfig(overrides, token)
 	}
 	cmd.Env = harness.MergeEnv(overrides)
 	harness.ConfigureProcessGroup(cmd)

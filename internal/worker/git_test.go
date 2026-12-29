@@ -43,7 +43,7 @@ func TestGitManagerLifecycleAndFailedSetupRecovery(t *testing.T) {
 	bare := initBareRepo(t, tmp)
 	workRoot := filepath.Join(tmp, "workroot")
 
-	gm := NewGitManager(workRoot, "")
+	gm := NewGitManager(workRoot)
 	gm.RepoURLFunc = func(slug string) string { return bare }
 
 	// 1. Failing setup_cmd must remove the fresh worktree so next Turn retries.
@@ -54,7 +54,7 @@ func TestGitManagerLifecycleAndFailedSetupRecovery(t *testing.T) {
 		MergePolicy:   "pr",
 		SetupCmd:      "echo boom && exit 1",
 	}
-	if _, _, err := gm.EnsureWorktree(context.Background(), specFail, "JIM-1", "jim-1-feat", "main", false); err == nil {
+	if _, _, err := gm.EnsureWorktree(context.Background(), specFail, "JIM-1", "jim-1-feat", "main", false, "", ""); err == nil {
 		t.Fatal("expected setup_cmd failure")
 	}
 	if _, err := os.Stat(gm.WorktreeDir("jimpo/demo", "JIM-1")); !os.IsNotExist(err) {
@@ -64,7 +64,7 @@ func TestGitManagerLifecycleAndFailedSetupRecovery(t *testing.T) {
 	// 2. Next attempt with working setup_cmd succeeds (even though local branch already existed!).
 	specOK := specFail
 	specOK.SetupCmd = "touch .setup-ran"
-	wt, fresh, err := gm.EnsureWorktree(context.Background(), specOK, "JIM-1", "jim-1-feat", "main", false)
+	wt, fresh, err := gm.EnsureWorktree(context.Background(), specOK, "JIM-1", "jim-1-feat", "main", false, "", "")
 	if err != nil {
 		t.Fatalf("EnsureWorktree failed: %v", err)
 	}
@@ -77,7 +77,7 @@ func TestGitManagerLifecycleAndFailedSetupRecovery(t *testing.T) {
 
 	// 3. Reuse existing worktree when setupPreviouslyOK is true (no re-run of setup_cmd).
 	_ = os.Remove(filepath.Join(wt, ".setup-ran"))
-	wt2, fresh2, err := gm.EnsureWorktree(context.Background(), specOK, "JIM-1", "jim-1-feat", "main", true)
+	wt2, fresh2, err := gm.EnsureWorktree(context.Background(), specOK, "JIM-1", "jim-1-feat", "main", true, "", "")
 	if err != nil || wt2 != wt || fresh2 {
 		t.Fatalf("expected reuse of existing worktree, got wt=%q fresh=%v err=%v", wt2, fresh2, err)
 	}
@@ -94,7 +94,7 @@ func TestGitManagerLifecycleAndFailedSetupRecovery(t *testing.T) {
 		t.Fatal("expected worktree directory to be removed")
 	}
 	// Recreating on the preserved local branch succeeds.
-	if _, _, err := gm.EnsureWorktree(context.Background(), specOK, "JIM-1", "jim-1-feat", "main", false); err != nil {
+	if _, _, err := gm.EnsureWorktree(context.Background(), specOK, "JIM-1", "jim-1-feat", "main", false, "", ""); err != nil {
 		t.Fatalf("re-create worktree on preserved branch failed: %v", err)
 	}
 }

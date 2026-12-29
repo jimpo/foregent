@@ -81,15 +81,6 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 	tokens := linear.NewTokenProvider(linearAPIURL, os.Getenv("LINEAR_CLIENT_ID"), os.Getenv("LINEAR_CLIENT_SECRET"), nil)
 	linearClient := linear.NewClient(linearAPIURL, tokens, nil)
 
-	coord := coordinator.New(coordinator.Options{
-		Config:              cfg,
-		LinearClient:        linearClient,
-		LinearWebhookSecret: os.Getenv("LINEAR_WEBHOOK_SECRET"),
-		WorkerTokens:        workerTokens,
-		StatusToken:         os.Getenv("STATUS_TOKEN"),
-		Logger:              logger,
-	})
-
 	ghAuth, err := loadGitHubAppAuth()
 	if err != nil {
 		return err
@@ -109,6 +100,20 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 		botLogin = botID.Login
 		logger.Info("github app authenticated", "bot_login", botID.Login, "git_email", botID.GitAuthorEmail)
 	}
+
+	coordOpts := coordinator.Options{
+		Config:              cfg,
+		LinearClient:        linearClient,
+		LinearWebhookSecret: os.Getenv("LINEAR_WEBHOOK_SECRET"),
+		WorkerTokens:        workerTokens,
+		StatusToken:         os.Getenv("STATUS_TOKEN"),
+		Logger:              logger,
+	}
+	if ghAuth != nil {
+		coordOpts.GitHubAuth = ghAuth
+	}
+	coord := coordinator.New(coordOpts)
+
 	if ghSecret != "" {
 		ghClient := github.NewClient(os.Getenv("GITHUB_API_URL"), ghAuth, nil)
 		ghClient.Logger = logger
@@ -179,7 +184,6 @@ func runWorker(args []string, logger *slog.Logger) error {
 		WorkRoot:          *workRoot,
 		Tags:              splitCSV(*tagsFlag),
 		MaxConcurrentRuns: *maxRuns,
-		GitHubToken:       os.Getenv("GITHUB_TOKEN"),
 		Harnesses:         harnesses,
 		Logger:            logger,
 	})

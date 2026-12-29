@@ -2,6 +2,8 @@ package coordinator_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -11,10 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/jimpo/foregent/internal/config"
 	"github.com/jimpo/foregent/internal/coordinator"
 	"github.com/jimpo/foregent/internal/harness"
 	"github.com/jimpo/foregent/internal/linear"
+	"github.com/jimpo/foregent/internal/protocol"
 	"github.com/jimpo/foregent/internal/sim"
 	"github.com/jimpo/foregent/internal/worker"
 )
@@ -99,7 +103,7 @@ func setupE2E(t *testing.T, tomlCfg string, maxConcurrent int, fh *fakeHarness) 
 	s.CoordinatorURL = srv.URL
 
 	workRoot := filepath.Join(tmp, "workroot")
-	gm := worker.NewGitManager(workRoot, "")
+	gm := worker.NewGitManager(workRoot)
 	gm.RepoURLFunc = func(slug string) string { return bare }
 
 	wk, err := worker.New(worker.Options{
@@ -618,7 +622,7 @@ func TestE2E_CoordinatorRestartUnackedReplayAndGraceWindow(t *testing.T) {
 	s.CoordinatorURL = srv1.URL
 
 	workRoot := filepath.Join(tmp, "workroot")
-	gm := worker.NewGitManager(workRoot, "")
+	gm := worker.NewGitManager(workRoot)
 	gm.RepoURLFunc = func(slug string) string { return bare }
 
 	wk, err := worker.New(worker.Options{
@@ -709,4 +713,232 @@ func envSimCreate(s *sim.Sim, key string) linear.Issue {
 
 func listenSameAddr(addr string) (net.Listener, error) {
 	return net.Listen("tcp", addr)
+}
+
+type stubGitHubAuth struct {
+	mu     sync.Mutex
+	tokens map[string]string
+	errs   map[string]error
+	name   string
+	email  string
+	idErr  error
+}
+
+func (s *stubGitHubAuth) InstallationToken(_ context.Context, owner string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.errs[owner]; err != nil {
+		return "", err
+	}
+	return s.tokens[owner], nil
+}
+
+func (s *stubGitHubAuth) GitIdentity(_ context.Context) (string, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.name, s.email, s.idErr
+}
+
+func TestGitHubAuthDispatch_DotfilesAndFailure(t *testing.T) {
+	cfg, err := config.Parse([]byte(`
+default_harness = "agy"
+
+[repos.demo]
+github = "jimpo/demo"
+default_branch = "main"
+merge_policy = "pr"
+worker_tags = ["devbox"]
+
+[repos.demo.dotfiles]
+repo = "otherorg/dotfiles"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := sim.New("lin-sec", "gh-sec")
+	t.Cleanup(s.Close)
+
+	tp := linear.NewTokenProvider(s.URL(), "cid", "csec", nil)
+	lc := linear.NewClient(s.URL(), tp, nil)
+
+	auth := &stubGitHubAuth{
+		tokens: map[string]string{
+			"jimpo":    "tok-jimpo-main",
+			"otherorg": "tok-otherorg-df",
+		},
+		errs:  make(map[string]error),
+		name:  "foregent[bot]",
+		email: "123456+foregent[bot]@users.noreply.github.com",
+	}
+
+	coord := coordinator.New(coordinator.Options{
+		Config:              cfg,
+		LinearClient:        lc,
+		LinearWebhookSecret: "lin-sec",
+		WorkerTokens:        []string{"wk-tok"},
+		StartupGrace:        -1,
+		DebounceDelay:       25 * time.Millisecond,
+		GitHubAuth:          auth,
+	})
+	srv := httptest.NewServer(coord.Handler())
+	t.Cleanup(func() {
+		coord.Close()
+		srv.Close()
+	})
+	s.CoordinatorURL = srv.URL
+
+	// Connect a lightweight fake Worker over WebSocket so we can inspect exact StartTurnFrame payloads.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/worker"
+	ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: map[string][]string{"Authorization": {"Bearer wk-tok"}},
+	})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer ws.CloseNow()
+
+	regBytes, _ := protocol.MarshalFrame(protocol.RegisterFrame{
+		Type:              protocol.TypeRegister,
+		WorkerID:          "fake-wk",
+		Tags:              []string{"devbox"},
+		MaxConcurrentRuns: 4,
+		Harnesses:         []string{"agy"},
+	})
+	if err := ws.Write(ctx, websocket.MessageText, regBytes); err != nil {
+		t.Fatalf("write register: %v", err)
+	}
+
+	startTurns := make(chan protocol.StartTurnFrame, 8)
+	go func() {
+		for {
+			_, data, err := ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			var env protocol.Envelope
+			if err := json.Unmarshal(data, &env); err == nil && env.Type == protocol.TypeStartTurn {
+				var st protocol.StartTurnFrame
+				if err := json.Unmarshal(data, &st); err == nil {
+					startTurns <- st
+				}
+			}
+		}
+	}()
+
+	completeTurn := func(st protocol.StartTurnFrame) {
+		doneBytes, _ := protocol.MarshalFrame(protocol.TurnDoneFrame{
+			Type:            protocol.TypeTurnDone,
+			LinearSessionID: st.LinearSessionID,
+			TurnID:          st.TurnID,
+			Seq:             1,
+			Status:          protocol.StatusCompleted,
+			FinalText:       "done",
+		})
+		if err := ws.Write(ctx, websocket.MessageText, doneBytes); err != nil {
+			t.Fatalf("write turn_done: %v", err)
+		}
+	}
+
+	// 1. Cross-owner dotfiles fetches DotfilesToken for otherorg without putting it in Env.
+	envSimCreate(s, "JIM-10")
+	if _, err := s.DelegateIssue("JIM-10"); err != nil {
+		t.Fatal(err)
+	}
+	var st1 protocol.StartTurnFrame
+	select {
+	case st1 = <-startTurns:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for StartTurnFrame #1")
+	}
+	if st1.Env["GITHUB_TOKEN"] != "tok-jimpo-main" {
+		t.Fatalf("st1 GITHUB_TOKEN = %q, want tok-jimpo-main", st1.Env["GITHUB_TOKEN"])
+	}
+	if st1.DotfilesToken != "tok-otherorg-df" {
+		t.Fatalf("st1 DotfilesToken = %q, want tok-otherorg-df", st1.DotfilesToken)
+	}
+	for k, v := range st1.Env {
+		if strings.Contains(strings.ToLower(k), "dotfiles") || v == "tok-otherorg-df" {
+			t.Fatalf("DotfilesToken leaked into StartTurnFrame.Env: %s=%q", k, v)
+		}
+	}
+	completeTurn(st1)
+
+	// 2. When dotfiles owner lookup fails, Coordinator still dispatches with empty DotfilesToken.
+	auth.mu.Lock()
+	auth.errs["otherorg"] = errors.New("not installed on otherorg")
+	auth.mu.Unlock()
+
+	envSimCreate(s, "JIM-11")
+	if _, err := s.DelegateIssue("JIM-11"); err != nil {
+		t.Fatal(err)
+	}
+	var st2 protocol.StartTurnFrame
+	select {
+	case st2 = <-startTurns:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for StartTurnFrame #2")
+	}
+	if st2.Env["GITHUB_TOKEN"] != "tok-jimpo-main" {
+		t.Fatalf("st2 GITHUB_TOKEN = %q, want tok-jimpo-main", st2.Env["GITHUB_TOKEN"])
+	}
+	if st2.DotfilesToken != "" {
+		t.Fatalf("st2 DotfilesToken = %q, want empty", st2.DotfilesToken)
+	}
+	completeTurn(st2)
+
+	// 3. When InstallationToken fails for main repo owner, Coordinator posts Linear error
+	// activity and releases the Issue lock cleanly so a retry dispatches normally.
+	auth.mu.Lock()
+	auth.errs["jimpo"] = errors.New("installation suspended")
+	auth.mu.Unlock()
+
+	envSimCreate(s, "JIM-12")
+	sess12, err := s.DelegateIssue("JIM-12")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acts, err := s.WaitForActivity(ctx, sess12, func(list []sim.RecordedActivity) bool {
+		for _, a := range list {
+			if a.Content["type"] == "error" {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		t.Fatalf("timed out waiting for error activity on JIM-12: %v", err)
+	}
+	var errBody string
+	for _, a := range acts {
+		if a.Content["type"] == "error" {
+			errBody, _ = a.Content["body"].(string)
+		}
+	}
+	if !strings.Contains(errBody, "Failed to obtain GitHub App credentials for jimpo") {
+		t.Fatalf("unexpected error activity body: %q", errBody)
+	}
+	if strings.Contains(errBody, "tok-jimpo-main") {
+		t.Fatalf("error activity leaked token: %q", errBody)
+	}
+
+	// Restore main owner auth and verify Issue lock was released by dispatching a retry.
+	auth.mu.Lock()
+	delete(auth.errs, "jimpo")
+	auth.mu.Unlock()
+	if err := s.PromptSession(sess12, "retry after auth restored"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case st3 := <-startTurns:
+		if st3.IssueKey != "JIM-12" || st3.Env["GITHUB_TOKEN"] != "tok-jimpo-main" {
+			t.Fatalf("unexpected retry StartTurnFrame: %+v", st3)
+		}
+		completeTurn(st3)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for retry StartTurnFrame after failed auth dispatch (Issue lock not released?)")
+	}
 }

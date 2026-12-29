@@ -2,6 +2,7 @@ package github_test
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -21,13 +22,19 @@ import (
 type recordingHarness struct {
 	mu      sync.Mutex
 	prompts map[string][]string
+	envs    map[string][]map[string]string
 }
 
 func (r *recordingHarness) Name() string { return "agy" }
 func (r *recordingHarness) Start(_ context.Context, req harness.RunRequest, _ func(harness.NormalizedEvent)) (harness.RunHandle, error) {
 	key := filepath.Base(req.WorkDir)
+	envCopy := make(map[string]string, len(req.Env))
+	for k, v := range req.Env {
+		envCopy[k] = v
+	}
 	r.mu.Lock()
 	r.prompts[key] = append(r.prompts[key], req.Prompt)
+	r.envs[key] = append(r.envs[key], envCopy)
 	count := len(r.prompts[key])
 	r.mu.Unlock()
 	return &recHandle{key: key, count: count}, nil
@@ -51,6 +58,12 @@ func (r *recordingHarness) promptsFor(key string) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.prompts[key]...)
+}
+
+func (r *recordingHarness) envsFor(key string) []map[string]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]map[string]string(nil), r.envs[key]...)
 }
 
 func setupM3Env(t *testing.T) (*sim.Sim, *recordingHarness, string) {
@@ -93,14 +106,6 @@ labels = ["public"]
 	tp := linear.NewTokenProvider(s.URL(), "cid", "csec", nil)
 	lc := linear.NewClient(s.URL(), tp, nil)
 
-	coord := coordinator.New(coordinator.Options{
-		Config:              cfg,
-		LinearClient:        lc,
-		LinearWebhookSecret: "lin-sec",
-		WorkerTokens:        []string{"wk-tok"},
-		StartupGrace:        -1,
-		DebounceDelay:       40 * time.Millisecond,
-	})
 	ghAuth, err := github.NewAppAuth(github.AppAuthOptions{
 		APIURL:        s.URL(),
 		AppID:         s.GitHubAppID,
@@ -113,6 +118,16 @@ labels = ["public"]
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	coord := coordinator.New(coordinator.Options{
+		Config:              cfg,
+		LinearClient:        lc,
+		LinearWebhookSecret: "lin-sec",
+		WorkerTokens:        []string{"wk-tok"},
+		StartupGrace:        -1,
+		DebounceDelay:       40 * time.Millisecond,
+		GitHubAuth:          ghAuth,
+	})
 	ghClient := github.NewClient(s.URL(), ghAuth, nil)
 	ghClient.MergeabilityWait = 20 * time.Millisecond
 	coord.SetGitHubHandler(github.NewWebhookHandler(cfg, "gh-sec", botID.Login, ghClient, coord, nil))
@@ -124,9 +139,12 @@ labels = ["public"]
 	})
 	s.CoordinatorURL = srv.URL
 
-	rh := &recordingHarness{prompts: make(map[string][]string)}
+	rh := &recordingHarness{
+		prompts: make(map[string][]string),
+		envs:    make(map[string][]map[string]string),
+	}
 	workRoot := filepath.Join(tmp, "workroot")
-	gm := worker.NewGitManager(workRoot, "")
+	gm := worker.NewGitManager(workRoot)
 	gm.RepoURLFunc = func(string) string { return bare }
 
 	wk, err := worker.New(worker.Options{
@@ -202,6 +220,30 @@ func TestM3_E2E_GitHubIssueCommentLookupAndPushConflictRetry(t *testing.T) {
 	waitResponses(t, s, sess100, 1)
 	waitResponses(t, s, sess101, 1)
 	waitResponses(t, s, sess102, 1)
+
+	// Verify per-turn GitHub App token & git identity injection reached the Harness on JIM-100.
+	envs100 := rh.envsFor("JIM-100")
+	if len(envs100) != 1 {
+		t.Fatalf("expected 1 env capture for JIM-100, got %d", len(envs100))
+	}
+	env100 := envs100[0]
+	if !strings.HasPrefix(env100["GITHUB_TOKEN"], "ghs_sim_101_") {
+		t.Fatalf("GITHUB_TOKEN = %q, want prefix ghs_sim_101_", env100["GITHUB_TOKEN"])
+	}
+	if env100["GIT_AUTHOR_NAME"] != "foregent[bot]" || env100["GIT_COMMITTER_NAME"] != "foregent[bot]" {
+		t.Fatalf("unexpected git author/committer name: author=%q committer=%q", env100["GIT_AUTHOR_NAME"], env100["GIT_COMMITTER_NAME"])
+	}
+	wantEmail := "123456+foregent[bot]@users.noreply.github.com"
+	if env100["GIT_AUTHOR_EMAIL"] != wantEmail || env100["GIT_COMMITTER_EMAIL"] != wantEmail {
+		t.Fatalf("unexpected git author/committer email: author=%q committer=%q", env100["GIT_AUTHOR_EMAIL"], env100["GIT_COMMITTER_EMAIL"])
+	}
+	if env100["GIT_CONFIG_KEY_0"] != "http.https://github.com/.extraHeader" {
+		t.Fatalf("GIT_CONFIG_KEY_0 = %q, want http.https://github.com/.extraHeader", env100["GIT_CONFIG_KEY_0"])
+	}
+	wantHeader := "AUTHORIZATION: basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+env100["GITHUB_TOKEN"]))
+	if env100["GIT_CONFIG_VALUE_0"] != wantHeader {
+		t.Fatalf("GIT_CONFIG_VALUE_0 = %q, want %q", env100["GIT_CONFIG_VALUE_0"], wantHeader)
+	}
 
 	// Register simulated GitHub PRs: JIM-100 starts UNKNOWN -> retries -> CONFLICTING!
 	s.AddPR("jimpo/foregent", sim.SimPR{

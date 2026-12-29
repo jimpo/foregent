@@ -146,6 +146,7 @@ type StartTurnFrame struct {
 	Model           string            `json:"model,omitempty"`
 	ResumeSessionID string            `json:"resume_session_id,omitempty"`
 	Env             map[string]string `json:"env,omitempty"`
+	DotfilesToken   string            `json:"dotfiles_token,omitempty"`
 }
 
 // SteerTurnFrame injects a follow-up message into an active Turn.

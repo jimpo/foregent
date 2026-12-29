@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,7 +36,6 @@ type Options struct {
 	WorkRoot          string
 	Tags              []string
 	MaxConcurrentRuns int
-	GitHubToken       string
 	Harnesses         map[string]harness.Harness
 	Git               *GitManager
 	Logger            *slog.Logger
@@ -128,7 +128,7 @@ func New(opts Options) (*Worker, error) {
 	}
 	gm := opts.Git
 	if gm == nil {
-		gm = NewGitManager(opts.WorkRoot, opts.GitHubToken)
+		gm = NewGitManager(opts.WorkRoot)
 	}
 	store, unackedDone, err := LoadSessionStore(filepath.Join(opts.WorkRoot, "sessions.json"))
 	if err != nil {
@@ -484,8 +484,14 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		return
 	}
 
+	ghToken := f.Env["GITHUB_TOKEN"]
+	dotfilesToken := f.DotfilesToken
+	if dotfilesToken == "" && f.RepoSpec.Dotfiles != nil && sameGitHubOwner(f.RepoSpec.GitHub, f.RepoSpec.Dotfiles.Repo) {
+		dotfilesToken = ghToken
+	}
+
 	setupOK := w.sessions.IsWorktreeSetupOK(f.RepoSpec.GitHub, f.IssueKey)
-	wtDir, freshSetup, err := w.git.EnsureWorktree(turnCtx, f.RepoSpec, f.IssueKey, f.BranchName, f.BaseBranch, setupOK)
+	wtDir, freshSetup, err := w.git.EnsureWorktree(turnCtx, f.RepoSpec, f.IssueKey, f.BranchName, f.BaseBranch, setupOK, ghToken, dotfilesToken)
 	if err != nil {
 		if at.isStopped() || errors.Is(err, context.Canceled) || turnCtx.Err() != nil {
 			w.finishTurn(at, sess, protocol.StatusInterrupted, "", "")
@@ -579,12 +585,23 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		resumeID = sess.HarnessSessionID
 	}
 
+	harnessEnv := make(map[string]string, len(f.Env)+4)
+	for k, v := range f.Env {
+		harnessEnv[k] = v
+	}
+	if ghToken != "" {
+		appendGitHubAuthConfig(harnessEnv, ghToken)
+		if harnessEnv["GIT_TERMINAL_PROMPT"] == "" {
+			harnessEnv["GIT_TERMINAL_PROMPT"] = "0"
+		}
+	}
+
 	handle, err := h.Start(turnCtx, harness.RunRequest{
 		WorkDir:         wtDir,
 		Prompt:          f.Prompt,
 		Model:           f.Model,
 		ResumeSessionID: resumeID,
-		Env:             f.Env,
+		Env:             harnessEnv,
 		RawLogPath:      rawLogPath,
 	}, emit)
 	if err != nil {
@@ -813,4 +830,10 @@ func (t *activeTurn) isStopped() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.stopped
+}
+
+func sameGitHubOwner(slugA, slugB string) bool {
+	ownerA, _, _ := strings.Cut(slugA, "/")
+	ownerB, _, _ := strings.Cut(slugB, "/")
+	return ownerA != "" && strings.EqualFold(ownerA, ownerB)
 }

@@ -105,14 +105,6 @@ worker_tags = ["sim"]
 	tp := linear.NewTokenProvider(s.URL(), "sim-cid", "sim-csec", nil)
 	lc := linear.NewClient(s.URL(), tp, nil)
 
-	coord := coordinator.New(coordinator.Options{
-		Config:              cfg,
-		LinearClient:        lc,
-		LinearWebhookSecret: "sim-linear-secret",
-		WorkerTokens:        []string{"sim-wk-token"},
-		DebounceDelay:       100 * time.Millisecond,
-		Logger:              logger,
-	})
 	ghAuth, err := github.NewAppAuth(github.AppAuthOptions{
 		APIURL:        s.URL(),
 		AppID:         s.GitHubAppID,
@@ -127,6 +119,16 @@ worker_tags = ["sim"]
 		fmt.Fprintf(os.Stderr, "github bot identity: %v\n", err)
 		os.Exit(1)
 	}
+
+	coord := coordinator.New(coordinator.Options{
+		Config:              cfg,
+		LinearClient:        lc,
+		LinearWebhookSecret: "sim-linear-secret",
+		WorkerTokens:        []string{"sim-wk-token"},
+		DebounceDelay:       100 * time.Millisecond,
+		Logger:              logger,
+		GitHubAuth:          ghAuth,
+	})
 	ghClient := github.NewClient(s.URL(), ghAuth, nil)
 	ghClient.MergeabilityWait = 20 * time.Millisecond
 	coord.SetGitHubHandler(github.NewWebhookHandler(cfg, "sim-gh-secret", botID.Login, ghClient, coord, logger))
@@ -138,7 +140,7 @@ worker_tags = ["sim"]
 	}()
 
 	workRoot := filepath.Join(tmpDir, "workroot")
-	gm := worker.NewGitManager(workRoot, "")
+	gm := worker.NewGitManager(workRoot)
 	gm.RepoURLFunc = func(slug string) string { return bare }
 
 	wk, err := worker.New(worker.Options{
