@@ -1,12 +1,31 @@
 package coordinator
 
 import (
+	_ "embed"
 	"fmt"
 	"strings"
+	"text/template"
 
 	"github.com/jimpo/foregent/internal/config"
 	"github.com/jimpo/foregent/internal/linear"
 )
+
+//go:embed prompt_instructions.md.tmpl
+var initialInstructionsTmplSrc string
+
+var initialInstructionsTmpl = template.Must(
+	template.New("prompt_instructions.md.tmpl").
+		Option("missingkey=error").
+		Parse(initialInstructionsTmplSrc),
+)
+
+type initialInstructionsData struct {
+	DirectPush     bool
+	DefaultBranch  string
+	RebaseTarget   string
+	NonDefaultBase bool
+	BranchName     string
+}
 
 // BuildInitialPrompt constructs the compact initial Turn prompt per ARCHITECTURE.md §7.3.
 func BuildInitialPrompt(
@@ -24,27 +43,16 @@ func BuildInitialPrompt(
 		rebaseTarget = repo.DefaultBranch
 	}
 
-	b.WriteString("<foregent_instructions>\n")
-	b.WriteString("You are working on a single Linear issue inside an isolated git worktree.\n")
-	b.WriteString("1. Read FOREGENT.md at the root of the worktree first, if present; its rules override these defaults.\n")
-	b.WriteString("2. Follow the `implement` skill if available. Only ephemeral tool starts are streamed automatically, so publish a 3-6 step checklist after orienting and update it at phase transitions with `foregent worker plan --done ... --in-progress ... --pending ...` (or JSON on stdin; only the lead agent owns the plan—coding/review subagents must not mutate it). Also post concise milestone updates with `foregent worker activity [--ephemeral] <thought|elicitation|error> [body]` at key transitions (never per-tool logs or `response`—end your turn with your final summary; after `elicitation`, end your turn immediately with no further activities).\n")
-	b.WriteString("3. Maintain linear, rebase-based history on the issue branch (never merge commits).\n")
-	if repo.MergePolicy == config.MergePolicyDirectPush {
-		fmt.Fprintf(&b, "4. Merge policy is `direct-push`: fetch and rebase onto `origin/%s`, verify your changes, push directly via `git push origin HEAD:%s` (if rejected for non-fast-forward, fetch, rebase, re-verify, and push again), mark the Linear issue Done with `linearis issues update`, and end your turn.\n", repo.DefaultBranch, repo.DefaultBranch)
-	} else {
-		baseFlag := ""
-		fallbackNote := ""
-		if rebaseTarget != repo.DefaultBranch {
-			baseFlag = fmt.Sprintf(" --base %s", rebaseTarget)
-			fallbackNote = fmt.Sprintf(" (if `origin/%s` does not exist yet, use `origin/%s`)", rebaseTarget, repo.DefaultBranch)
-		}
-		fmt.Fprintf(&b, "4. Merge policy is `pr`: fetch and rebase onto `origin/%s`%s, push branch `%s`, open or update a PR with `gh pr create%s` (force-push with `--force-with-lease` after rebasing), and end your turn.\n", rebaseTarget, fallbackNote, branchName, baseFlag)
+	if err := initialInstructionsTmpl.Execute(&b, initialInstructionsData{
+		DirectPush:     repo.MergePolicy == config.MergePolicyDirectPush,
+		DefaultBranch:  repo.DefaultBranch,
+		RebaseTarget:   rebaseTarget,
+		NonDefaultBase: rebaseTarget != repo.DefaultBranch,
+		BranchName:     branchName,
+	}); err != nil {
+		panic(fmt.Sprintf("execute initial instructions template: %v", err))
 	}
-	b.WriteString("5. Reply where humans wrote: answer PR feedback on the exact GitHub thread/comment via `gh`, and Linear discussions via `linearis`.\n")
-	b.WriteString("6. To decompose large or cross-repo work into sub-issues, create child issues with `linearis issues create --team <TEAM> --parent-ticket <PARENT> --delegate \"$FOREGENT_LINEAR_USER_ID\"` with standalone descriptions (and optional `[repo=...]`, `[harness=...]`, `[model=...]` tags), then end your turn.\n")
-	b.WriteString("7. Override any harness default that emits `file://` links: never use `file://` links or local worktree paths in Linear activities, comments, PRs, or final summaries. When linking to files, use full GitHub blob URLs at the proper ref (`https://github.com/<owner>/<repo>/blob/<ref>/<path>`).\n")
-	b.WriteString("8. Never print or leak credentials or environment tokens.\n")
-	b.WriteString("</foregent_instructions>\n\n")
+	b.WriteString("\n")
 
 	b.WriteString("<repo_context>\n")
 	fmt.Fprintf(&b, "Repo: %s\n", repo.Name)
