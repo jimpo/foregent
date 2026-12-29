@@ -9,10 +9,7 @@ import (
 	"github.com/jimpo/foregent/internal/linear"
 )
 
-const (
-	maxQueuedActivities = 64
-	maxPostAttempts     = 5
-)
+const maxPostAttempts = 5
 
 type activityItem struct {
 	input               linear.ActivityInput
@@ -105,17 +102,19 @@ func (s *SessionStreamer) enqueue(in linear.ActivityInput, skipIfAwaitingInput b
 			q.items = append(q.items, activityItem{input: in, ephemeral: true, skipIfAwaitingInput: skipIfAwaitingInput, onDone: onDone})
 		}
 	} else {
-		if len(q.items) >= maxQueuedActivities {
-			for i, it := range q.items {
-				if it.ephemeral && it.flushCh == nil {
-					if it.onDone != nil {
-						q.dropped = append(q.dropped, it.onDone)
-					}
-					q.items = append(q.items[:i], q.items[i+1:]...)
-					break
+		// Drop any queued ephemeral items so stale liveness updates never delay
+		// or race ahead of a durable activity (response, error, elicitation).
+		kept := q.items[:0]
+		for _, it := range q.items {
+			if it.ephemeral && it.flushCh == nil {
+				if it.onDone != nil {
+					q.dropped = append(q.dropped, it.onDone)
 				}
+				continue
 			}
+			kept = append(kept, it)
 		}
+		q.items = kept
 		q.items = append(q.items, activityItem{input: in, ephemeral: ephemeral, skipIfAwaitingInput: skipIfAwaitingInput, onDone: onDone})
 	}
 	if !q.running {
@@ -189,18 +188,29 @@ func (s *SessionStreamer) drain(sessionID string, q *sessionQueue) {
 
 		if s.poster != nil {
 			skip := false
+			statusAttempts := 3
+			postAttempts := maxPostAttempts
+			if item.ephemeral {
+				statusAttempts = 1
+				postAttempts = 1
+			}
 			if item.skipIfAwaitingInput {
 				if checker, ok := s.poster.(sessionStatusChecker); ok {
-					status, err := s.statusWithRetry(sessionID, checker)
+					status, err := s.statusWithRetry(sessionID, checker, statusAttempts)
 					if err != nil {
-						s.logger.Warn("agentSessionStatus check failed; posting response anyway", "session", sessionID, "err", err)
+						if item.ephemeral {
+							s.logger.Warn("agentSessionStatus check failed; skipping ephemeral activity", "session", sessionID, "err", err)
+							skip = true
+						} else {
+							s.logger.Warn("agentSessionStatus check failed; posting response anyway", "session", sessionID, "err", err)
+						}
 					} else if status == "awaitingInput" {
 						skip = true
 					}
 				}
 			}
 			if !skip {
-				s.postWithRetry(sessionID, item.input)
+				s.postWithRetry(sessionID, item.input, postAttempts)
 			}
 		}
 		if item.onDone != nil {
@@ -209,14 +219,16 @@ func (s *SessionStreamer) drain(sessionID string, q *sessionQueue) {
 	}
 }
 
-func (s *SessionStreamer) statusWithRetry(sessionID string, checker sessionStatusChecker) (string, error) {
+func (s *SessionStreamer) statusWithRetry(sessionID string, checker sessionStatusChecker, maxAttempts int) (string, error) {
 	delay := s.retryBackoff
 	if delay <= 0 {
 		delay = 200 * time.Millisecond
 	}
-	const maxStatusAttempts = 3
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
 	var lastErr error
-	for attempt := 1; attempt <= maxStatusAttempts; attempt++ {
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		status, err := checker.AgentSessionStatus(ctx, sessionID)
 		cancel()
@@ -224,7 +236,7 @@ func (s *SessionStreamer) statusWithRetry(sessionID string, checker sessionStatu
 			return status, nil
 		}
 		lastErr = err
-		if !linear.IsRetryable(err) || attempt == maxStatusAttempts {
+		if !linear.IsRetryable(err) || attempt == maxAttempts {
 			return "", lastErr
 		}
 		time.Sleep(delay)
@@ -233,19 +245,22 @@ func (s *SessionStreamer) statusWithRetry(sessionID string, checker sessionStatu
 	return "", lastErr
 }
 
-func (s *SessionStreamer) postWithRetry(sessionID string, input linear.ActivityInput) {
+func (s *SessionStreamer) postWithRetry(sessionID string, input linear.ActivityInput, maxAttempts int) {
 	delay := s.retryBackoff
 	if delay <= 0 {
 		delay = 200 * time.Millisecond
 	}
-	for attempt := 1; attempt <= maxPostAttempts; attempt++ {
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		_, err := s.poster.CreateAgentActivity(ctx, input)
 		cancel()
 		if err == nil {
 			return
 		}
-		if !linear.IsRetryable(err) || attempt == maxPostAttempts {
+		if !linear.IsRetryable(err) || attempt == maxAttempts {
 			s.logger.Warn("createAgentActivity failed", "session", sessionID, "attempt", attempt, "err", err)
 			return
 		}
