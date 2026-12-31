@@ -3,8 +3,9 @@ name: foregent-worker
 description: >-
   Conventions for agents working on Linear issues dispatched by a Foregent Worker:
   lead-owned `foregent worker plan` checklists, high-signal `foregent worker activity`
-  updates and elicitations, issue state transitions, concise plain-English tone and
-  GitHub blob linking, sub-issue decomposition via `linearis`, and replying where humans wrote.
+  updates and elicitations, Linear issue state and label rules, concise plain-English
+  tone and GitHub blob linking, sub-issue decomposition via `linearis`, and replying
+  where humans wrote.
 ---
 
 # Foregent Worker Conventions
@@ -33,9 +34,11 @@ You are running inside an isolated git worktree managed by a Foregent Worker on 
 - **Error** (`foregent worker activity error "<message>"`): use only for fatal/unrecoverable failures that must surface explicitly.
 - **Never post per-tool logs or `response`** via `foregent worker activity` — end your turn with your final summary instead (the Coordinator posts it as the session `response`).
 
-## Issue state transitions
+## Linear issue state and labels
 
-- Leave delegation state transitions (such as moving an issue to `In Progress` on delegation or `Done` when a PR merges) to Foregent unless you are explicitly responsible for them — e.g., marking the issue `Done` via `linearis issues update` after pushing under `direct-push`, or moving it to `In Review` when handing off a `design` or `investigation`.
+- Read the issue and recent comments first (use `linearis` if you need full or updated details beyond `<linear_issue>`).
+- Respect repo label rules (e.g., stop before coding on `design` or `investigation` issues and post findings or a proposal as a comment).
+- Leave delegation state transitions (such as `In Progress` on delegation or `Done` when a PR merges) to Foregent unless you are explicitly responsible for them — e.g., marking the issue `Done` via `linearis issues update` after pushing under `direct-push`, or moving it to `In Review` when handing off a `design` or `investigation`.
 - Do not change the issue's title, description, labels, or priority unless asked; record design decisions or deviations in a comment.
 
 ## Tone and links
