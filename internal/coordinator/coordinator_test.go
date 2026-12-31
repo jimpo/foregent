@@ -363,8 +363,7 @@ func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
 	for _, want := range []string{
 		"JIM-10",
 		"FOREGENT.md",
-		"foregent worker activity",
-		"foregent worker plan",
+		"`foregent-worker` and `implement`",
 		"file://",
 		"https://github.com/<owner>/<repo>/blob/<ref>/<path>",
 	} {

@@ -122,6 +122,9 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    home.file.".agents/skills/foregent-worker".source =
+      lib.mkDefault ../../skills/foregent-worker;
+
     systemd.user.services.foregent-worker = {
       Unit = {
         Description = "Foregent coding Worker";
