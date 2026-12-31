@@ -156,6 +156,8 @@ func (w *connectedWorker) freeSlots() int {
 type issueState struct {
 	issueKey         string
 	issueID          string
+	assigneeID       string
+	assigneeKnown    bool
 	repoName         string
 	branchName       string
 	baseBranch       string
@@ -777,7 +779,14 @@ func (c *Coordinator) reconcileTerminalIssues(issueKeys []string) {
 			}
 			c.logger.Info("cleaning up issue that became terminal while offline", "issue", key, "state", issue.State.Name)
 			c.initiateCleanup(key, true)
+			continue
 		}
+		c.mu.Lock()
+		if is := c.issues[key]; is != nil {
+			is.assigneeID = issueAssigneeID(issue)
+			is.assigneeKnown = true
+		}
+		c.mu.Unlock()
 	}
 }
 
@@ -1103,7 +1112,7 @@ func (c *Coordinator) handleSessionCreated(p *linear.WebhookPayload) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	issue := c.hydrateOrFallbackIssue(ctx, whIssue)
+	issue, hydrated := c.hydrateOrFallbackIssue(ctx, whIssue)
 
 	if !isMention && c.linear != nil && linear.IsPreStartedState(issue.State.Type) {
 		if target, ok := linear.FirstStartedState(issue.TeamStates); ok {
@@ -1120,6 +1129,7 @@ func (c *Coordinator) handleSessionCreated(p *linear.WebhookPayload) {
 	c.mu.Lock()
 	is := c.ensureIssueLocked(issue.Identifier)
 	is.issueID = issue.ID
+	applyIssueAssigneeLocked(is, issue, hydrated)
 	is.gen++ // supersedes any in-flight cleanup generation
 	ss := &sessionState{
 		linearSessionID: sessionID,
@@ -1287,11 +1297,12 @@ func (c *Coordinator) handleSessionPrompted(p *linear.WebhookPayload) {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		freshIssue := c.hydrateOrFallbackIssue(ctx, whIssue)
+		freshIssue, hydrated := c.hydrateOrFallbackIssue(ctx, whIssue)
 		cancel()
 		tags := ParseIssueTags(freshIssue.Description)
 		c.mu.Lock()
 		if is2, ok2 := c.issues[issueKey]; ok2 {
+			applyIssueAssigneeLocked(is2, freshIssue, hydrated)
 			if ss2, ok3 := is2.sessions[sessionID]; ok3 {
 				ss2.cachedIssue = freshIssue
 				c.dispatchInitialTurnLocked(is2, ss2, repo, tags.BaseBranch, freshIssue, tags, ss2.cachedGuidance, !ss2.delegated, ss2.cachedTrigger)
@@ -1320,12 +1331,13 @@ func (c *Coordinator) handleSessionPrompted(p *linear.WebhookPayload) {
 func (c *Coordinator) completeStatelessRepoSelection(p *linear.WebhookPayload, repo config.RepoConfig) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	issue := c.hydrateOrFallbackIssue(ctx, p.AgentSession.Issue)
+	issue, hydrated := c.hydrateOrFallbackIssue(ctx, p.AgentSession.Issue)
 	tags := ParseIssueTags(issue.Description)
 
 	c.mu.Lock()
 	is := c.ensureIssueLocked(issue.Identifier)
 	is.issueID = issue.ID
+	applyIssueAssigneeLocked(is, issue, hydrated)
 	ss := &sessionState{
 		linearSessionID: p.AgentSession.ID,
 		issueKey:        issue.Identifier,
@@ -1410,6 +1422,20 @@ func (c *Coordinator) handleIssueUpdate(p *linear.WebhookPayload) {
 			c.maybeWakeParentOnChildTerminal(whIssue, hydrated)
 			return
 		}
+	}
+
+	// 1b. Track assignee updates so subsequent Turns inherit the latest human assignee.
+	if _, assigneeChanged := p.UpdatedFrom["assigneeId"]; assigneeChanged {
+		newAssigneeID := strings.TrimSpace(whIssue.AssigneeID)
+		if newAssigneeID == "" && whIssue.Assignee != nil {
+			newAssigneeID = strings.TrimSpace(whIssue.Assignee.ID)
+		}
+		c.mu.Lock()
+		if is := c.issues[whIssue.Identifier]; is != nil {
+			is.assigneeID = newAssigneeID
+			is.assigneeKnown = true
+		}
+		c.mu.Unlock()
 	}
 
 	// 2. Title or description edits (ignore own-actor edits to prevent self-wake loops).
@@ -1828,6 +1854,7 @@ func (c *Coordinator) dispatchStartTurn(workerID string, frame protocol.StartTur
 	defer cancel()
 
 	env := make(map[string]string)
+	var linearUID string
 	if c.linear != nil {
 		tok, tokErr := c.linear.BearerToken(ctx)
 		uid, uidErr := c.linear.ViewerID(ctx)
@@ -1836,6 +1863,7 @@ func (c *Coordinator) dispatchStartTurn(workerID string, frame protocol.StartTur
 			c.failDispatch(workerID, frame, errMsg)
 			return
 		}
+		linearUID = uid
 		env["LINEAR_API_TOKEN"] = "Bearer " + tok
 		env["FOREGENT_LINEAR_USER_ID"] = uid
 		env["FOREGENT_LINEAR_SESSION_ID"] = frame.LinearSessionID
@@ -1867,34 +1895,60 @@ func (c *Coordinator) dispatchStartTurn(workerID string, frame protocol.StartTur
 			}
 		}
 	}
-	frame.Env = env
+
+	c.mu.Lock()
+	var assigneeID string
+	var assigneeKnown bool
+	var issueID, triggerComment string
+	var guidance []linear.GuidanceItem
+	if is := c.issues[frame.IssueKey]; is != nil {
+		assigneeID = is.assigneeID
+		assigneeKnown = is.assigneeKnown
+		issueID = is.issueID
+		if ss := is.sessions[frame.LinearSessionID]; ss != nil {
+			guidance = ss.cachedGuidance
+			triggerComment = ss.cachedTrigger
+		}
+	}
+	repo := c.cfg.Repos[frame.RepoSpec.Name]
+	c.mu.Unlock()
 
 	// If this is a follow-up with no established Harness Thread (e.g. after Coordinator
 	// restart following a failed initial Turn), hydrate the Issue here outside c.mu so
 	// stopRequested checks below still cancel it cleanly.
 	var hydratedIssue *linear.Issue
+	var fetchedAssignee bool
 	if !frame.IsInitial && frame.ResumeSessionID == "" {
-		c.mu.Lock()
-		var issueID, triggerComment string
-		var guidance []linear.GuidanceItem
-		if is := c.issues[frame.IssueKey]; is != nil {
-			issueID = is.issueID
-			if ss := is.sessions[frame.LinearSessionID]; ss != nil {
-				guidance = ss.cachedGuidance
-				triggerComment = ss.cachedTrigger
-			}
-		}
-		repo := c.cfg.Repos[frame.RepoSpec.Name]
-		c.mu.Unlock()
-
-		hydratedIssue = c.hydrateOrFallbackIssue(ctx, &linear.WebhookIssue{
+		var hydrated bool
+		hydratedIssue, hydrated = c.hydrateOrFallbackIssue(ctx, &linear.WebhookIssue{
 			ID:         issueID,
 			Identifier: frame.IssueKey,
 			BranchName: frame.BranchName,
 		})
 		frame.Prompt = BuildInitialPrompt(repo, hydratedIssue, frame.BranchName, frame.BaseBranch, guidance, !frame.Delegated, triggerComment) + "\n\n" + frame.Prompt
 		frame.IsInitial = true
+		if aid := issueAssigneeID(hydratedIssue); hydrated || aid != "" {
+			assigneeID = aid
+			fetchedAssignee = true
+		}
+	} else if !assigneeKnown && c.linear != nil {
+		// Recover assignee after Coordinator restart when resuming an existing Harness Thread.
+		lookup := issueID
+		if lookup == "" {
+			lookup = frame.IssueKey
+		}
+		if fetched, err := c.linear.FetchIssue(ctx, lookup); err == nil {
+			assigneeID = issueAssigneeID(fetched)
+			fetchedAssignee = true
+		} else {
+			c.logger.Warn("failed to hydrate issue assignee on resumed turn", "issue", frame.IssueKey, "err", err)
+		}
 	}
+
+	if c.linear != nil && assigneeID != "" && assigneeID != linearUID {
+		env["FOREGENT_LINEAR_ASSIGNEE_ID"] = assigneeID
+	}
+	frame.Env = env
 
 	c.mu.Lock()
 	delete(c.dispatchingTurns, frame.TurnID)
@@ -1907,6 +1961,10 @@ func (c *Coordinator) dispatchStartTurn(workerID string, frame protocol.StartTur
 		c.scheduleLocked()
 		c.mu.Unlock()
 		return
+	}
+	if fetchedAssignee && !is.assigneeKnown {
+		is.assigneeID = assigneeID
+		is.assigneeKnown = true
 	}
 	if hydratedIssue != nil && hydratedIssue.Title != "" {
 		if ss := is.sessions[frame.LinearSessionID]; ss != nil && ss.cachedIssue == nil {
@@ -2018,19 +2076,34 @@ func (c *Coordinator) isKnownOrAdvertisedHarnessLocked(name string) bool {
 	return false
 }
 
-func (c *Coordinator) hydrateOrFallbackIssue(ctx context.Context, whIssue *linear.WebhookIssue) *linear.Issue {
+func (c *Coordinator) hydrateOrFallbackIssue(ctx context.Context, whIssue *linear.WebhookIssue) (*linear.Issue, bool) {
 	if c.linear != nil && whIssue != nil {
 		lookup := whIssue.ID
 		if lookup == "" {
 			lookup = whIssue.Identifier
 		}
 		if fetched, err := c.linear.FetchIssue(ctx, lookup); err == nil {
-			return fetched
+			return fetched, true
 		} else {
 			c.logger.Warn("hydrate issue failed; falling back to webhook payload", "issue", whIssue.Identifier, "err", err)
 		}
 	}
-	return webhookIssueToLinear(whIssue)
+	return webhookIssueToLinear(whIssue), false
+}
+
+func applyIssueAssigneeLocked(is *issueState, issue *linear.Issue, hydrated bool) {
+	if is == nil {
+		return
+	}
+	if hydrated {
+		is.assigneeID = issueAssigneeID(issue)
+		is.assigneeKnown = true
+		return
+	}
+	if aid := issueAssigneeID(issue); aid != "" {
+		is.assigneeID = aid
+		is.assigneeKnown = true
+	}
 }
 
 func webhookIssueToLinear(wh *linear.WebhookIssue) *linear.Issue {
@@ -2052,11 +2125,30 @@ func webhookIssueToLinear(wh *linear.WebhookIssue) *linear.Issue {
 			Type: wh.State.Type,
 		}
 	}
+	if wh.Assignee != nil && (wh.Assignee.ID != "" || wh.Assignee.Name != "") {
+		id := wh.Assignee.ID
+		if id == "" {
+			id = wh.AssigneeID
+		}
+		iss.Assignee = &linear.User{
+			ID:   id,
+			Name: wh.Assignee.Name,
+		}
+	} else if wh.AssigneeID != "" {
+		iss.Assignee = &linear.User{ID: wh.AssigneeID}
+	}
 	if wh.Team != nil {
 		iss.TeamID = wh.Team.ID
 		iss.TeamKey = wh.Team.Key
 	}
 	return iss
+}
+
+func issueAssigneeID(issue *linear.Issue) string {
+	if issue == nil || issue.Assignee == nil {
+		return ""
+	}
+	return strings.TrimSpace(issue.Assignee.ID)
 }
 
 func (c *Coordinator) ensureIssueLocked(issueKey string) *issueState {

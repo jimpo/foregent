@@ -96,6 +96,8 @@ type WebhookIssue struct {
 	URL         string `json:"url"`
 	BranchName  string `json:"branchName"`
 	ParentID    string `json:"parentId"`
+	AssigneeID  string `json:"assigneeId"`
+	Assignee    *User  `json:"assignee"`
 	StateID     string `json:"stateId"`
 	State       *struct {
 		ID   string `json:"id"`

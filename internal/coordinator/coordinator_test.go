@@ -1243,3 +1243,137 @@ func TestStatusIncludesSessionModel(t *testing.T) {
 		t.Fatalf("sess-2 model should be omitted when empty, got %v", byID["sess-2"]["model"])
 	}
 }
+
+func TestE2E_TurnEnvAssigneeInheritance(t *testing.T) {
+	type capturedTurn struct {
+		env    map[string]string
+		prompt string
+	}
+	var mu sync.Mutex
+	turnsBySession := make(map[string][]capturedTurn)
+
+	fh := &fakeHarness{
+		name: "agy",
+		run: func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) *fakeHandle {
+			envCopy := make(map[string]string, len(req.Env))
+			for k, v := range req.Env {
+				envCopy[k] = v
+			}
+			sessID := req.Env["FOREGENT_LINEAR_SESSION_ID"]
+			mu.Lock()
+			turnsBySession[sessID] = append(turnsBySession[sessID], capturedTurn{
+				env:    envCopy,
+				prompt: req.Prompt,
+			})
+			turnIdx := len(turnsBySession[sessID])
+			mu.Unlock()
+			return &fakeHandle{
+				waitFn: func() (harness.RunResult, error) {
+					return harness.RunResult{
+						HarnessSessionID: "thread-" + sessID,
+						FinalText:        "done-" + string(rune('0'+turnIdx)),
+					}, nil
+				},
+			}
+		},
+	}
+
+	env := setupE2E(t, singleRepoTOML, 3, fh)
+
+	waitResponses := func(sessID string, wantCount int) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := env.sim.WaitForActivity(ctx, sessID, func(list []sim.RecordedActivity) bool {
+			count := 0
+			for _, a := range list {
+				if a.Content["type"] == "response" {
+					count++
+				}
+			}
+			return count >= wantCount
+		})
+		if err != nil {
+			t.Fatalf("WaitForActivity(%s, %d): %v", sessID, wantCount, err)
+		}
+	}
+
+	// 1. Human-assigned issue: initial turn and follow-up turn both receive FOREGENT_LINEAR_ASSIGNEE_ID.
+	humanIss := env.sim.CreateIssue(sim.CreateIssueOpts{
+		Identifier:  "JIM-352",
+		Title:       "Human assigned",
+		Description: "Decompose into sub-issues.",
+		Assignee:    &linear.User{ID: "human-42", Name: "Jim Posen"},
+	})
+	humanSess, err := env.sim.DelegateIssue(humanIss.Identifier)
+	if err != nil {
+		t.Fatalf("DelegateIssue(JIM-352): %v", err)
+	}
+	waitResponses(humanSess, 1)
+
+	if err := env.sim.PromptSession(humanSess, "Continue decomposing."); err != nil {
+		t.Fatalf("PromptSession(JIM-352): %v", err)
+	}
+	waitResponses(humanSess, 2)
+
+	// 2. Issue assigned to the Foregent app user itself: must NOT inject FOREGENT_LINEAR_ASSIGNEE_ID.
+	appIss := env.sim.CreateIssue(sim.CreateIssueOpts{
+		Identifier:  "JIM-353",
+		Title:       "Bot assigned",
+		Description: "Assigned to app user.",
+		Assignee:    &linear.User{ID: env.sim.AppUserID, Name: "Foregent"},
+	})
+	appSess, err := env.sim.DelegateIssue(appIss.Identifier)
+	if err != nil {
+		t.Fatalf("DelegateIssue(JIM-353): %v", err)
+	}
+	waitResponses(appSess, 1)
+
+	// 3. Unassigned issue: must NOT inject FOREGENT_LINEAR_ASSIGNEE_ID or Assignee prompt line.
+	unassignedIss := env.sim.CreateIssue(sim.CreateIssueOpts{
+		Identifier:  "JIM-354",
+		Title:       "Unassigned",
+		Description: "No assignee.",
+	})
+	unassignedSess, err := env.sim.DelegateIssue(unassignedIss.Identifier)
+	if err != nil {
+		t.Fatalf("DelegateIssue(JIM-354): %v", err)
+	}
+	waitResponses(unassignedSess, 1)
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	humanTurns := turnsBySession[humanSess]
+	if len(humanTurns) != 2 {
+		t.Fatalf("expected 2 turns for JIM-352, got %d", len(humanTurns))
+	}
+	if got := humanTurns[0].env["FOREGENT_LINEAR_ASSIGNEE_ID"]; got != "human-42" {
+		t.Fatalf("initial turn FOREGENT_LINEAR_ASSIGNEE_ID = %q, want %q", got, "human-42")
+	}
+	if got := humanTurns[1].env["FOREGENT_LINEAR_ASSIGNEE_ID"]; got != "human-42" {
+		t.Fatalf("follow-up turn FOREGENT_LINEAR_ASSIGNEE_ID = %q, want %q", got, "human-42")
+	}
+	if !strings.Contains(humanTurns[0].prompt, "Assignee: Jim Posen\n") {
+		t.Fatalf("JIM-352 initial prompt missing Assignee line:\n%s", humanTurns[0].prompt)
+	}
+
+	appTurns := turnsBySession[appSess]
+	if len(appTurns) != 1 {
+		t.Fatalf("expected 1 turn for JIM-353, got %d", len(appTurns))
+	}
+	if val, ok := appTurns[0].env["FOREGENT_LINEAR_ASSIGNEE_ID"]; ok {
+		t.Fatalf("expected FOREGENT_LINEAR_ASSIGNEE_ID to be omitted when assigned to app user, got %q", val)
+	}
+
+	unassignedTurns := turnsBySession[unassignedSess]
+	if len(unassignedTurns) != 1 {
+		t.Fatalf("expected 1 turn for JIM-354, got %d", len(unassignedTurns))
+	}
+	if val, ok := unassignedTurns[0].env["FOREGENT_LINEAR_ASSIGNEE_ID"]; ok {
+		t.Fatalf("expected FOREGENT_LINEAR_ASSIGNEE_ID to be omitted for unassigned issue, got %q", val)
+	}
+	if strings.Contains(unassignedTurns[0].prompt, "Assignee:") {
+		t.Fatalf("unexpected Assignee line in unassigned prompt:\n%s", unassignedTurns[0].prompt)
+	}
+}

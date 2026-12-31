@@ -90,3 +90,48 @@ func TestBuildInitialPromptTemplates(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildInitialPromptAssignee(t *testing.T) {
+	repo := config.RepoConfig{
+		Name:          "foregent",
+		GitHub:        "jimpo/foregent",
+		DefaultBranch: "main",
+		MergePolicy:   config.MergePolicyPR,
+	}
+
+	t.Run("assignee with name and id", func(t *testing.T) {
+		issue := &linear.Issue{
+			Identifier: "JIM-352",
+			Title:      "Inherit assignee",
+			State:      linear.WorkflowState{Name: "In Progress", Type: "started"},
+			Assignee:   &linear.User{ID: "user-human-1", Name: "Jim Posen"},
+		}
+		got := coordinator.BuildInitialPrompt(repo, issue, "foregent/jim-352", "main", nil, false, "")
+		if !strings.Contains(got, "Assignee: Jim Posen\n") {
+			t.Fatalf("expected Assignee line with name:\n%s", got)
+		}
+	})
+
+	t.Run("assignee with id only", func(t *testing.T) {
+		issue := &linear.Issue{
+			Identifier: "JIM-352",
+			Title:      "Inherit assignee",
+			Assignee:   &linear.User{ID: "user-human-1"},
+		}
+		got := coordinator.BuildInitialPrompt(repo, issue, "foregent/jim-352", "main", nil, false, "")
+		if !strings.Contains(got, "Assignee: user-human-1\n") {
+			t.Fatalf("expected Assignee fallback to ID:\n%s", got)
+		}
+	})
+
+	t.Run("unassigned", func(t *testing.T) {
+		issue := &linear.Issue{
+			Identifier: "JIM-352",
+			Title:      "Inherit assignee",
+		}
+		got := coordinator.BuildInitialPrompt(repo, issue, "foregent/jim-352", "main", nil, false, "")
+		if strings.Contains(got, "Assignee:") {
+			t.Fatalf("unexpected Assignee line for unassigned issue:\n%s", got)
+		}
+	})
+}

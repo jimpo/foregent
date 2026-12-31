@@ -384,3 +384,94 @@ func TestUpdateAgentSessionPlan(t *testing.T) {
 		t.Fatalf("unexpected HTTP 400 error: %v (retryable=%v)", err, IsRetryable(err))
 	}
 }
+
+func TestClientFetchIssueAssignee(t *testing.T) {
+	var sawAssigneeField atomic.Bool
+	issues := map[string]map[string]any{
+		"JIM-1": {
+			"id":          "issue-1",
+			"identifier":  "JIM-1",
+			"title":       "Assigned issue",
+			"description": "Body",
+			"url":         "https://linear.app/sim/issue/JIM-1",
+			"branchName":  "foregent/jim-1",
+			"state":       map[string]any{"id": "s1", "name": "In Progress", "type": "started", "position": 1},
+			"assignee":    map[string]any{"id": "user-human-1", "name": "Jim Posen"},
+			"team": map[string]any{
+				"id":     "team-jim",
+				"key":    "JIM",
+				"states": map[string]any{"nodes": []any{}},
+			},
+			"labels":      map[string]any{"nodes": []any{}},
+			"children":    map[string]any{"nodes": []any{}},
+			"comments":    map[string]any{"nodes": []any{}},
+			"attachments": map[string]any{"nodes": []any{}},
+		},
+		"JIM-2": {
+			"id":          "issue-2",
+			"identifier":  "JIM-2",
+			"title":       "Unassigned issue",
+			"description": "Body",
+			"url":         "https://linear.app/sim/issue/JIM-2",
+			"branchName":  "foregent/jim-2",
+			"state":       map[string]any{"id": "s1", "name": "Backlog", "type": "backlog", "position": 0},
+			"assignee":    nil,
+			"team": map[string]any{
+				"id":     "team-jim",
+				"key":    "JIM",
+				"states": map[string]any{"nodes": []any{}},
+			},
+			"labels":      map[string]any{"nodes": []any{}},
+			"children":    map[string]any{"nodes": []any{}},
+			"comments":    map[string]any{"nodes": []any{}},
+			"attachments": map[string]any{"nodes": []any{}},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "expires_in": 3600})
+			return
+		}
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		if strings.Contains(req.Query, "assignee { id name }") {
+			sawAssigneeField.Store(true)
+		}
+		id, _ := req.Variables["id"].(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"issue": issues[id]},
+		})
+	}))
+	defer srv.Close()
+
+	tp := NewTokenProvider(srv.URL, "cid", "csec", srv.Client())
+	client := NewClient(srv.URL, tp, srv.Client())
+	ctx := context.Background()
+
+	assigned, err := client.FetchIssue(ctx, "JIM-1")
+	if err != nil {
+		t.Fatalf("FetchIssue(JIM-1) failed: %v", err)
+	}
+	if !sawAssigneeField.Load() {
+		t.Fatal("FetchIssue query did not request assignee { id name }")
+	}
+	wantAssignee := &User{ID: "user-human-1", Name: "Jim Posen"}
+	if !reflect.DeepEqual(assigned.Assignee, wantAssignee) {
+		t.Fatalf("assigned.Assignee = %+v, want %+v", assigned.Assignee, wantAssignee)
+	}
+
+	unassigned, err := client.FetchIssue(ctx, "JIM-2")
+	if err != nil {
+		t.Fatalf("FetchIssue(JIM-2) failed: %v", err)
+	}
+	if unassigned.Assignee != nil {
+		t.Fatalf("unassigned.Assignee = %+v, want nil", unassigned.Assignee)
+	}
+}
