@@ -23,20 +23,29 @@ func TestBuildInitialPromptTemplates(t *testing.T) {
 		for _, want := range []string{
 			"<foregent_instructions>\n",
 			"</foregent_instructions>\n\n<repo_context>\n",
-			"foregent worker plan",
-			"foregent worker activity",
+			"FOREGENT.md",
+			"`foregent-worker` and `implement`",
 			"file://",
 			"https://github.com/<owner>/<repo>/blob/<ref>/<path>",
 			"fetch and rebase onto `origin/main`,",
 			"push branch `foregent/jim-349`",
 			"`gh pr create`",
+			"credentials or environment tokens",
 		} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("pr default-base prompt missing %q:\n%s", want, got)
 			}
 		}
-		if strings.Contains(got, "--base") || strings.Contains(got, "does not exist yet") {
-			t.Fatalf("pr default-base prompt unexpectedly included non-default base text:\n%s", got)
+		for _, unwanted := range []string{
+			"--base",
+			"does not exist yet",
+			"foregent worker plan",
+			"foregent worker activity",
+			"linearis issues create",
+		} {
+			if strings.Contains(got, unwanted) {
+				t.Fatalf("pr default-base prompt unexpectedly included %q:\n%s", unwanted, got)
+			}
 		}
 	})
 
