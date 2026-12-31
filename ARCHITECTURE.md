@@ -251,7 +251,7 @@ Each adapter is backed by an opt-in contract test (`//go:build contract`) agains
 
 ### 7.3 Prompt Assembly & Turn Environment
 
-- **No runtime mutation of `~/.claude/skills` or `~/.agents/skills`:** Worker boxes managed with Nix Home Manager often mount skill directories as read-only Nix store symlinks. Foregent never writes into user skill directories at runtime; instead, `deploy/nix/worker-module.nix` declaratively links `skills/foregent-worker` into `~/.agents/skills/foregent-worker` and `~/.claude/skills/foregent-worker`.
+- **No runtime mutation of `~/.claude/skills` or `~/.agents/skills`:** Worker boxes managed with Nix Home Manager often mount skill directories as read-only Nix store symlinks. Foregent never writes into user skill directories at runtime; instead, `deploy/nix/worker-module.nix` declaratively links `skills/foregent-worker` into `~/.agents/skills/foregent-worker`.
 - **Initial Turn prompt:** The Coordinator assembles a compact, uniform prompt containing:
   1. `<foregent_instructions>` — hard invariants and dynamic per-Turn context only: read `FOREGENT.md` first (which wins over defaults), follow the `foregent-worker` and `implement` skills if available, maintain linear rebase-based history on the issue branch, land per `merge_policy` (`pr` vs. `direct-push`, rebasing onto `base_branch`), never emit `file://` links or local worktree paths (use full GitHub blob URLs `https://github.com/<owner>/<repo>/blob/<ref>/<path>` when linking is genuinely useful), and never leak credentials. Worker-specific CLI and communication etiquette (`foregent worker plan`, high-signal `foregent worker activity` usage, issue state transitions, replying where humans wrote, and sub-issue decomposition) lives in `skills/foregent-worker/SKILL.md`.
   2. `<repo_context>` — Repo name, GitHub slug, `default_branch`, `merge_policy`, `branch_name`, `base_branch`.
@@ -331,7 +331,7 @@ path = "foregent" # optional subdirectory within a shared dotfiles repo
   - `GET /healthz` — unauthenticated liveness/readiness probe for Kubernetes.
   - `GET /api/status` — Bearer-protected (or cluster-internal) JSON snapshot reporting connected Workers (ID, tags, harnesses, active/max slots), active and queued Sessions, and timestamps of the last authentic Linear and GitHub webhook deliveries. Designed to back a lightweight read-only SPA later.
 - **Kubernetes Deployment (Coordinator):** Single stateless Pod (`replicas: 1`, `strategy: Recreate` so rollouts never split Workers and webhooks across two Pods) + ConfigMap for `config.toml` + read-only Secret for env vars + Ingress with TLS termination for `/webhooks/linear`, `/webhooks/github`, and `/ws/worker`.
-- **Devbox Worker:** Managed via Nix Home Manager (`deploy/nix/worker-module.nix`, which runs the systemd user unit and links `skills/foregent-worker` into `~/.agents/skills/foregent-worker` and `~/.claude/skills/foregent-worker`) with `dotlink`, `gh`, `linearis`, `sccache`, and the four Harnesses provisioned on `PATH`.
+- **Devbox Worker:** Managed via Nix Home Manager (`deploy/nix/worker-module.nix`, which runs the systemd user unit and links `skills/foregent-worker` into `~/.agents/skills/foregent-worker`) with `dotlink`, `gh`, `linearis`, `sccache`, and the four Harnesses provisioned on `PATH`.
 
 ---
 
