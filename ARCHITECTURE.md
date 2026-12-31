@@ -82,7 +82,7 @@ Foregent V3 distills practical lessons from running Foregent V2 alongside altern
 
 ### 4.3 Restarts & Disconnects
 
-- **Coordinator rollout/restart:** Workers keep running in-flight Turns uninterrupted, keep all unacknowledged `turn_event`/`turn_done` frames until the Coordinator sends `ack {turn_id, seq}` (dropping only thoughts/ephemeral actions if bounded buffer fills, never `turn_done`), reconnect with exponential backoff, and include both their local `sessions.json` table (with `delegated`, `created_at`, `active_turn_id`) and unacknowledged frames inline inside `register`. The Coordinator reconciles `register` + unacked frames atomically, rebuilds Issue→Worker affinity, holds events for unknown Sessions for a 60s startup grace window while Workers reconnect, re-sends any in-flight `start_turn` missing from `register` (Worker deduplicates by `turn_id`), and queries Linear for the state of reported Issues to clean up any that became terminal while offline.
+- **Coordinator rollout/restart:** Workers keep running in-flight Turns uninterrupted, keep all unacknowledged `turn_event`/`turn_done` frames until the Coordinator sends `ack {turn_id, seq}` (dropping only `EventThought` and `EventActionStart` frames if the bounded buffer fills, never `turn_done`), reconnect with exponential backoff, and include both their local `sessions.json` table (with `delegated`, `created_at`, `active_turn_id`) and unacknowledged frames inline inside `register`. The Coordinator reconciles `register` + unacked frames atomically, rebuilds Issue→Worker affinity, holds events for unknown Sessions for a 60s startup grace window while Workers reconnect, re-sends any in-flight `start_turn` missing from `register` (Worker deduplicates by `turn_id`), and queries Linear for the state of reported Issues to clean up any that became terminal while offline.
 - **Worker restart / disconnect:** At Worker startup, any stale `active_turn_id` in `sessions.json` (whose Harness process died with the old Worker) is turned into an unacknowledged `turn_done(failed)` so Issues never stay permanently locked. While a Worker is disconnected, the Coordinator posts an ephemeral Linear `thought` (`Worker offline; queued until reconnect`) and holds follow-up events (and pending `stop_turn` commands) until that Worker reconnects. (Ephemeral K8s Worker failover is deferred until ephemeral Workers exist.)
 
 ---
@@ -135,17 +135,17 @@ Foregent V3 distills practical lessons from running Foregent V2 alongside altern
 
 ### 5.3 Linear Activity Streaming
 
-The Coordinator owns lifecycle activities (initial acknowledgment, repo `select` elicitation, queued/offline notices, ephemeral tool-start `action` indicators, stop/crash fallbacks, and the final `response`/`error` on `turn_done`), while the lead agent updates Linear's native `AgentSession` checklist via `foregent worker plan` (`agentSessionUpdate`) and posts high-signal `thought`/`elicitation` updates (surprising findings, key decisions, course-corrections, or human blocks—not routine milestones) via `foregent worker activity` (`FOREGENT_LINEAR_SESSION_ID` + `LINEAR_API_TOKEN`), as documented in `skills/foregent-worker/SKILL.md`. Harness `action_start` events stream as best-effort coalesced ephemeral `action` activities (with parameters truncated to 200 runes, dropping `foregent worker activity` command invocations themselves and dropping queued ephemeral items when a durable activity arrives), whereas raw Harness `thought` and `action_end` events are **not** mirrored to Linear (they are still acked so Workers drain unacked buffers, and full raw JSONL logs stay on disk in `<work_root>/logs/`).
+The Coordinator owns lifecycle activities (initial acknowledgment, repo `select` elicitation, queued/offline notices, stop/crash fallbacks, and the final `response`/`error` on `turn_done`), while the Worker runs a periodic (~30s, configurable) summarizer over the main agent's normalized event stream using headless Claude Haiku (`claude -p --no-session-persistence --safe-mode --tools "" --model haiku`, falling back to a deterministic plain-English 1-liner if the CLI fails, times out, or is set to `none`) and emits `turn_event` (`kind: "thought", ephemeral: true`) frames. Meanwhile, the lead agent updates Linear's native `AgentSession` checklist via `foregent worker plan` (`agentSessionUpdate`) and posts high-signal `thought`/`elicitation` updates (surprising findings, key decisions, course-corrections, or human blocks—not routine milestones) via `foregent worker activity` (`FOREGENT_LINEAR_SESSION_ID` + `LINEAR_API_TOKEN`), as documented in `skills/foregent-worker/SKILL.md`. Ephemeral summary `thought` frames stream as best-effort coalesced ephemeral `thought` activities (dropping queued ephemeral items when a durable activity arrives), whereas raw Harness `action_start`, `action_end`, and non-ephemeral `thought` events are **not** mirrored to Linear (the Coordinator acks and drops them so Workers drain unacked buffers, and full raw JSONL logs stay on disk in `<work_root>/logs/`).
 
-Before posting an ephemeral `action_start` or a normal-completion `response` on `turn_done`, the Coordinator checks `agentSession.status` and the latest non-ephemeral activity in Linear on the Session's serialized drain goroutine and skips posting if the Session is awaiting input (so an agent-posted `elicitation` is never clobbered even if an in-flight ephemeral action raced with it; if the status check fails, ephemeral actions are skipped while final `response` falls back to posting):
+Before posting an ephemeral `thought` or a normal-completion `response` on `turn_done`, the Coordinator checks `agentSession.status` in Linear on the Session's serialized drain goroutine and skips posting if the Session is awaiting input (so an agent-posted `elicitation` is never clobbered even if an in-flight ephemeral summary raced with it; if the status check fails, ephemeral thoughts are skipped while final `response` falls back to posting):
 
 | Source | Linear `AgentActivity` / `AgentSession` |
 |---|---|
 | Queued / Starting / Offline | `thought` (`ephemeral: true`) |
 | Lead agent via `foregent worker plan` | `agentSessionUpdate` (`plan` checklist) |
 | Lead agent via `foregent worker activity` | `thought` (optional `ephemeral`), `elicitation`, `error` |
-| `turn_event` (`action_start`) | `action` (`ephemeral: true`, coalesced; skipped if `awaitingInput`) |
-| `turn_event` (`thought` / `action_end`) | Acked and dropped (logged locally in Worker JSONL) |
+| `turn_event` (`thought`, `ephemeral: true`) | `thought` (`ephemeral: true`, coalesced; skipped if `awaitingInput`) |
+| `turn_event` (`action_start` / `action_end` / non-ephemeral `thought`) | Acked and dropped (logged locally in Worker JSONL; summarized on Worker) |
 | `turn_done` (`completed`) with `final_text` | `response` (skipped if the Session is awaiting input) |
 | `turn_done` (`interrupted`, e.g., `stop`) | `response` (`Stopped.`) |
 | `error` / `turn_done` (`failed`) | `error` |
@@ -208,7 +208,7 @@ All frames are JSON objects with a `type` discriminator:
 | Direction | `type` | Key Fields |
 |---|---|---|
 | Worker → Coordinator | `register` | `worker_id`, `tags[]`, `max_concurrent_runs`, `harnesses[]`, `cloned_repos[]`, `sessions[]` (`linear_session_id`, `issue_key`, `repo`, `harness`, `model`, `branch_name`, `base_branch`, `harness_session_id`, `delegated`, `created_at`, `active_turn_id?`), `unacked_events[]`, `unacked_done[]` |
-| Worker → Coordinator | `turn_event` | `linear_session_id`, `turn_id`, `seq`, `kind` (`thought` \| `action_start` \| `action_end` \| `error`), `tool_name?`, `tool_call_id?`, `parameter?`, `body?` |
+| Worker → Coordinator | `turn_event` | `linear_session_id`, `turn_id`, `seq`, `kind` (`thought` \| `action_start` \| `action_end` \| `error`), `ephemeral?`, `tool_name?`, `tool_call_id?`, `parameter?`, `body?` |
 | Worker → Coordinator | `turn_done` | `linear_session_id`, `turn_id`, `seq`, `harness_session_id`, `status` (`completed` \| `interrupted` \| `failed`), `final_text?`, `error?` |
 | Worker → Coordinator | `steer_result` | `linear_session_id`, `turn_id`, `steer_id`, `accepted` |
 | Coordinator → Worker | `ack` | `turn_id`, `seq` |
@@ -267,7 +267,7 @@ Each adapter is backed by an opt-in contract test (`//go:build contract`) agains
 
 Single production Go binary (`foregent`):
 - `foregent coordinator --config /etc/foregent/config.toml`
-- `foregent worker --coordinator wss://... --work-root ~/.foregent --max-concurrent-runs 3 [--tags devbox,rust]`
+- `foregent worker --coordinator wss://... --work-root ~/.foregent --max-concurrent-runs 3 [--tags devbox,rust] [--summary-interval 30s] [--summary-cli claude] [--summary-model haiku]`
 - `foregent worker activity [--ephemeral] <thought|elicitation|error> [body]`
 - `foregent worker plan (--done|--in-progress|--pending|--canceled <step>)... | -`
 

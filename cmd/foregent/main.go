@@ -64,7 +64,7 @@ func main() {
 func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
   foregent coordinator --config <path> [--listen :8080]
-  foregent worker --coordinator <wss://...> [--work-root ~/.foregent] [--max-concurrent-runs 3] [--tags a,b] [--worker-id name]
+  foregent worker --coordinator <wss://...> [--work-root ~/.foregent] [--max-concurrent-runs 3] [--tags a,b] [--worker-id name] [--summary-interval 30s] [--summary-cli claude] [--summary-model haiku]
   foregent worker activity [--ephemeral] <thought|elicitation|error> [body]
   foregent worker plan (--done|--in-progress|--pending|--canceled <step>)... | -
   foregent status [--coordinator <url>] [--token <bearer>] [-v|--verbose] [--json]
@@ -174,6 +174,48 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 	}
 }
 
+func parseWorkerFlags(args []string, stderr io.Writer) (worker.Options, error) {
+	fs := flag.NewFlagSet("worker", flag.ContinueOnError)
+	if stderr != nil {
+		fs.SetOutput(stderr)
+	}
+	coordURL := fs.String("coordinator", "", "Coordinator WebSocket URL (e.g. wss://.../ws/worker)")
+	workRoot := fs.String("work-root", "", "local work root directory (default ~/.foregent)")
+	workerID := fs.String("worker-id", "", "worker identifier (default hostname)")
+	maxRuns := fs.Int("max-concurrent-runs", 3, "maximum concurrent Harness Turns")
+	tagsFlag := fs.String("tags", "", "comma-separated worker tags")
+	summaryInterval := fs.Duration("summary-interval", worker.DefaultSummaryInterval, "interval between ephemeral Turn summaries")
+	summaryCLI := fs.String("summary-cli", worker.DefaultSummaryCLI, "headless summarizer CLI (claude or none)")
+	summaryModel := fs.String("summary-model", worker.DefaultSummaryModel, "model ID for the summary CLI")
+	if err := fs.Parse(args); err != nil {
+		return worker.Options{}, err
+	}
+	if *coordURL == "" {
+		return worker.Options{}, fmt.Errorf("--coordinator is required")
+	}
+	if *summaryInterval <= 0 {
+		return worker.Options{}, fmt.Errorf("--summary-interval must be positive (got %v)", *summaryInterval)
+	}
+	switch *summaryCLI {
+	case "claude", "none":
+	default:
+		return worker.Options{}, fmt.Errorf("--summary-cli must be %q or %q (got %q)", "claude", "none", *summaryCLI)
+	}
+
+	return worker.Options{
+		WorkerID:          *workerID,
+		CoordinatorURL:    *coordURL,
+		WorkRoot:          *workRoot,
+		Tags:              splitCSV(*tagsFlag),
+		MaxConcurrentRuns: *maxRuns,
+		Summary: worker.SummaryConfig{
+			Interval: *summaryInterval,
+			CLI:      *summaryCLI,
+			Model:    *summaryModel,
+		},
+	}, nil
+}
+
 func runWorker(args []string, logger *slog.Logger) error {
 	if len(args) > 0 {
 		switch args[0] {
@@ -184,17 +226,9 @@ func runWorker(args []string, logger *slog.Logger) error {
 		}
 	}
 
-	fs := flag.NewFlagSet("worker", flag.ContinueOnError)
-	coordURL := fs.String("coordinator", "", "Coordinator WebSocket URL (e.g. wss://.../ws/worker)")
-	workRoot := fs.String("work-root", "", "local work root directory (default ~/.foregent)")
-	workerID := fs.String("worker-id", "", "worker identifier (default hostname)")
-	maxRuns := fs.Int("max-concurrent-runs", 3, "maximum concurrent Harness Turns")
-	tagsFlag := fs.String("tags", "", "comma-separated worker tags")
-	if err := fs.Parse(args); err != nil {
+	opts, err := parseWorkerFlags(args, os.Stderr)
+	if err != nil {
 		return err
-	}
-	if *coordURL == "" {
-		return fmt.Errorf("--coordinator is required")
 	}
 
 	// Read and immediately scrub FOREGENT_WORKER_TOKEN from process env so Harnesses
@@ -210,16 +244,11 @@ func runWorker(args []string, logger *slog.Logger) error {
 		return fmt.Errorf("no supported Harness binaries found on PATH")
 	}
 
-	wk, err := worker.New(worker.Options{
-		WorkerID:          *workerID,
-		CoordinatorURL:    *coordURL,
-		Token:             workerToken,
-		WorkRoot:          *workRoot,
-		Tags:              splitCSV(*tagsFlag),
-		MaxConcurrentRuns: *maxRuns,
-		Harnesses:         harnesses,
-		Logger:            logger,
-	})
+	opts.Token = workerToken
+	opts.Harnesses = harnesses
+	opts.Logger = logger
+
+	wk, err := worker.New(opts)
 	if err != nil {
 		return err
 	}
@@ -227,7 +256,7 @@ func runWorker(args []string, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	logger.Info("foregent worker starting", "coordinator", *coordURL, "max_concurrent_runs", *maxRuns)
+	logger.Info("foregent worker starting", "coordinator", opts.CoordinatorURL, "max_concurrent_runs", opts.MaxConcurrentRuns)
 	return wk.Run(ctx)
 }
 
