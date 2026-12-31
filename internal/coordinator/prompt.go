@@ -73,6 +73,15 @@ func BuildInitialPrompt(
 		if issue.State.Name != "" {
 			fmt.Fprintf(&b, "State: %s (%s)\n", issue.State.Name, issue.State.Type)
 		}
+		if issue.Assignee != nil {
+			assignee := strings.TrimSpace(issue.Assignee.Name)
+			if assignee == "" {
+				assignee = strings.TrimSpace(issue.Assignee.ID)
+			}
+			if assignee != "" {
+				fmt.Fprintf(&b, "Assignee: %s\n", assignee)
+			}
+		}
 		if len(issue.Labels) > 0 {
 			fmt.Fprintf(&b, "Labels: %s\n", strings.Join(issue.Labels, ", "))
 		}

@@ -107,6 +107,12 @@ type IssueSummary struct {
 	StateType  string `json:"stateType,omitempty"`
 }
 
+// User models a Linear user reference (e.g. an Issue assignee).
+type User struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 // Issue is the hydrated Linear Issue snapshot used for routing and prompts.
 type Issue struct {
 	ID          string          `json:"id"`
@@ -116,6 +122,7 @@ type Issue struct {
 	URL         string          `json:"url"`
 	BranchName  string          `json:"branchName"`
 	State       WorkflowState   `json:"state"`
+	Assignee    *User           `json:"assignee,omitempty"`
 	TeamID      string          `json:"teamId"`
 	TeamKey     string          `json:"teamKey"`
 	TeamStates  []WorkflowState `json:"teamStates,omitempty"`
@@ -293,6 +300,7 @@ query FetchIssue($id: String!) {
     url
     branchName
     state { id name type position }
+    assignee { id name }
     team {
       id
       key
@@ -329,6 +337,7 @@ func (c *Client) FetchIssue(ctx context.Context, idOrKey string) (*Issue, error)
 			URL         string        `json:"url"`
 			BranchName  string        `json:"branchName"`
 			State       WorkflowState `json:"state"`
+			Assignee    *User         `json:"assignee"`
 			Team        struct {
 				ID     string `json:"id"`
 				Key    string `json:"key"`
@@ -403,6 +412,12 @@ func (c *Client) FetchIssue(ctx context.Context, idOrKey string) (*Issue, error)
 		TeamKey:     ri.Team.Key,
 		TeamStates:  ri.Team.States.Nodes,
 		Attachments: ri.Attachments.Nodes,
+	}
+	if ri.Assignee != nil && (ri.Assignee.ID != "" || ri.Assignee.Name != "") {
+		issue.Assignee = &User{
+			ID:   ri.Assignee.ID,
+			Name: ri.Assignee.Name,
+		}
 	}
 	if ri.Project != nil {
 		issue.ProjectName = ri.Project.Name

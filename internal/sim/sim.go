@@ -79,6 +79,7 @@ type CreateIssueOpts struct {
 	BranchName  string
 	StateType   string // default "backlog"
 	ParentKey   string
+	Assignee    *linear.User
 	Attachments []linear.Attachment
 }
 
@@ -246,6 +247,12 @@ func (s *Sim) CreateIssue(opts CreateIssueOpts) linear.Issue {
 		ProjectName: opts.ProjectName,
 		Labels:      append([]string(nil), opts.Labels...),
 		Attachments: append([]linear.Attachment(nil), opts.Attachments...),
+	}
+	if opts.Assignee != nil {
+		iss.Assignee = &linear.User{
+			ID:   opts.Assignee.ID,
+			Name: opts.Assignee.Name,
+		}
 	}
 	if opts.ParentKey != "" {
 		if parent, ok := s.issues[opts.ParentKey]; ok {
@@ -1167,6 +1174,12 @@ func encodeGraphQLIssue(iss *linear.Issue) map[string]any {
 		"children":    map[string]any{"nodes": children},
 		"comments":    map[string]any{"nodes": comments},
 		"attachments": map[string]any{"nodes": iss.Attachments},
+	}
+	if iss.Assignee != nil {
+		m["assignee"] = map[string]any{
+			"id":   iss.Assignee.ID,
+			"name": iss.Assignee.Name,
+		}
 	}
 	if iss.ProjectName != "" {
 		m["project"] = map[string]any{"name": iss.ProjectName}
