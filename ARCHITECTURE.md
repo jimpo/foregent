@@ -266,8 +266,8 @@ Each adapter is backed by an opt-in contract test (`//go:build contract`) agains
 ### 8.1 Binary Surface
 
 Single production Go binary (`foregent`):
-- `foregent coordinator --config /etc/foregent/config.toml`
-- `foregent worker --coordinator wss://... --work-root ~/.foregent --max-concurrent-runs 3 [--tags devbox,rust] [--summary-interval 30s] [--summary-cli claude] [--summary-model haiku]`
+- `foregent coordinator --config /etc/foregent/config.toml [--listen :8080] [--log-level info]`
+- `foregent worker --coordinator wss://... --work-root ~/.foregent --max-concurrent-runs 3 [--tags devbox,rust] [--summary-interval 30s] [--summary-cli claude] [--summary-model haiku] [--log-level info]`
 - `foregent worker activity [--ephemeral] <thought|elicitation|error> [body]`
 - `foregent worker plan (--done|--in-progress|--pending|--canceled <step>)... | -`
 
@@ -311,8 +311,8 @@ path = "foregent" # optional subdirectory within a shared dotfiles repo
 
 ### 8.3 Environment Variables
 
-- **Coordinator:** `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET`, `LINEAR_WEBHOOK_SECRET`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` (or `GITHUB_APP_PRIVATE_KEY_FILE`), optional `GITHUB_INSTALLATION_ID`, `GITHUB_WEBHOOK_SECRET`, `WORKER_TOKENS` (static Bearer token(s) for Worker WebSocket auth), `STATUS_TOKEN` (optional Bearer token for `/api/status`), and optional `LINEAR_API_URL` / `GITHUB_API_URL` overrides for testing (`internal/sim`).
-- **Worker:** `FOREGENT_WORKER_TOKEN`, Harness credentials/logins, `SCCACHE_DIR` / `RUSTC_WRAPPER` (GitHub installation tokens and git author identity arrive per-Turn from the Coordinator).
+- **Coordinator:** `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET`, `LINEAR_WEBHOOK_SECRET`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` (or `GITHUB_APP_PRIVATE_KEY_FILE`), optional `GITHUB_INSTALLATION_ID`, `GITHUB_WEBHOOK_SECRET`, `WORKER_TOKENS` (static Bearer token(s) for Worker WebSocket auth), `STATUS_TOKEN` (optional Bearer token for `/api/status`), optional `FOREGENT_LOG_LEVEL` (`debug`, `info`, `warn`, `error`, default `info`; overridden by `--log-level`), and optional `LINEAR_API_URL` / `GITHUB_API_URL` overrides for testing (`internal/sim`).
+- **Worker:** `FOREGENT_WORKER_TOKEN`, optional `FOREGENT_LOG_LEVEL` (`debug`, `info`, `warn`, `error`, default `info`; overridden by `--log-level`), Harness credentials/logins, `SCCACHE_DIR` / `RUSTC_WRAPPER` (GitHub installation tokens and git author identity arrive per-Turn from the Coordinator).
 
 ### 8.4 Worker Disk Layout
 

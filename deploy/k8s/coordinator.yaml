@@ -69,6 +69,9 @@ spec:
             - /etc/foregent/config.toml
             - --listen
             - :8080
+          env:
+            - name: FOREGENT_LOG_LEVEL
+              value: info
           ports:
             - name: http
               containerPort: 8080

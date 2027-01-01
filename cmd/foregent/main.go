@@ -26,7 +26,6 @@ import (
 )
 
 func main() {
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
@@ -35,9 +34,9 @@ func main() {
 	var err error
 	switch os.Args[1] {
 	case "coordinator":
-		err = runCoordinator(os.Args[2:], logger)
+		err = runCoordinator(os.Args[2:])
 	case "worker":
-		err = runWorker(os.Args[2:], logger)
+		err = runWorker(os.Args[2:])
 	case "status":
 		if err := runStatus(os.Args[2:], os.Stdout, os.Getenv, nil, time.Now); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
@@ -56,38 +55,114 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
-		logger.Error("foregent exited with error", "err", err)
+		newLogger(os.Stderr, slog.LevelInfo).Error("foregent exited with error", "err", err)
 		os.Exit(1)
 	}
 }
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
-  foregent coordinator --config <path> [--listen :8080]
-  foregent worker --coordinator <wss://...> [--work-root ~/.foregent] [--max-concurrent-runs 3] [--tags a,b] [--worker-id name] [--summary-interval 30s] [--summary-cli claude] [--summary-model haiku]
+  foregent coordinator --config <path> [--listen :8080] [--log-level info]
+  foregent worker --coordinator <wss://...> [--work-root ~/.foregent] [--max-concurrent-runs 3] [--tags a,b] [--worker-id name] [--summary-interval 30s] [--summary-cli claude] [--summary-model haiku] [--log-level info]
   foregent worker activity [--ephemeral] <thought|elicitation|error> [body]
   foregent worker plan (--done|--in-progress|--pending|--canceled <step>)... | -
   foregent status [--coordinator <url>] [--token <bearer>] [-v|--verbose] [--json]
 `)
 }
 
-func runCoordinator(args []string, logger *slog.Logger) error {
+func newLogger(w io.Writer, level slog.Level) *slog.Logger {
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: level}))
+}
+
+func parseLogLevel(raw string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("must be one of debug, info, warn, error (got %q)", raw)
+	}
+}
+
+func resolveLogLevel(flagVal string, flagSet bool, getenv func(string) string) (slog.Level, error) {
+	if flagSet {
+		lvl, err := parseLogLevel(flagVal)
+		if err != nil {
+			return 0, fmt.Errorf("invalid --log-level: %w", err)
+		}
+		return lvl, nil
+	}
+	if getenv != nil {
+		if envVal := getenv("FOREGENT_LOG_LEVEL"); strings.TrimSpace(envVal) != "" {
+			lvl, err := parseLogLevel(envVal)
+			if err != nil {
+				return 0, fmt.Errorf("invalid FOREGENT_LOG_LEVEL: %w", err)
+			}
+			return lvl, nil
+		}
+	}
+	return slog.LevelInfo, nil
+}
+
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	var set bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+type coordinatorFlags struct {
+	configPath string
+	listenAddr string
+	logLevel   slog.Level
+}
+
+func parseCoordinatorFlags(args []string, stderr io.Writer, getenv func(string) string) (coordinatorFlags, error) {
 	fs := flag.NewFlagSet("coordinator", flag.ContinueOnError)
+	if stderr != nil {
+		fs.SetOutput(stderr)
+	}
 	configPath := fs.String("config", "", "path to Coordinator TOML config")
 	listenAddr := fs.String("listen", ":8080", "HTTP listen address")
+	logLevelFlag := fs.String("log-level", "", "log level: debug, info, warn, or error (default info, or FOREGENT_LOG_LEVEL)")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return coordinatorFlags{}, err
 	}
 	if *configPath == "" {
-		return fmt.Errorf("--config is required")
+		return coordinatorFlags{}, fmt.Errorf("--config is required")
 	}
+	logLevel, err := resolveLogLevel(*logLevelFlag, flagWasSet(fs, "log-level"), getenv)
+	if err != nil {
+		return coordinatorFlags{}, err
+	}
+	return coordinatorFlags{
+		configPath: *configPath,
+		listenAddr: *listenAddr,
+		logLevel:   logLevel,
+	}, nil
+}
+
+func runCoordinator(args []string) error {
+	flags, err := parseCoordinatorFlags(args, os.Stderr, os.Getenv)
+	if err != nil {
+		return err
+	}
+	logger := newLogger(os.Stderr, flags.logLevel)
 
 	workerTokens := splitCSV(os.Getenv("WORKER_TOKENS"))
 	if len(workerTokens) == 0 {
 		return fmt.Errorf("WORKER_TOKENS environment variable is required")
 	}
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := config.Load(flags.configPath)
 	if err != nil {
 		return err
 	}
@@ -145,7 +220,7 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 	}
 
 	srv := &http.Server{
-		Addr:              *listenAddr,
+		Addr:              flags.listenAddr,
 		Handler:           coord.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -155,7 +230,7 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("foregent coordinator listening", "addr", *listenAddr)
+		logger.Info("foregent coordinator listening", "addr", flags.listenAddr)
 		errCh <- srv.ListenAndServe()
 	}()
 
@@ -174,7 +249,7 @@ func runCoordinator(args []string, logger *slog.Logger) error {
 	}
 }
 
-func parseWorkerFlags(args []string, stderr io.Writer) (worker.Options, error) {
+func parseWorkerFlags(args []string, stderr io.Writer, getenv func(string) string) (worker.Options, slog.Level, error) {
 	fs := flag.NewFlagSet("worker", flag.ContinueOnError)
 	if stderr != nil {
 		fs.SetOutput(stderr)
@@ -187,19 +262,24 @@ func parseWorkerFlags(args []string, stderr io.Writer) (worker.Options, error) {
 	summaryInterval := fs.Duration("summary-interval", worker.DefaultSummaryInterval, "interval between ephemeral Turn summaries")
 	summaryCLI := fs.String("summary-cli", worker.DefaultSummaryCLI, "headless summarizer CLI (claude or none)")
 	summaryModel := fs.String("summary-model", worker.DefaultSummaryModel, "model ID for the summary CLI")
+	logLevelFlag := fs.String("log-level", "", "log level: debug, info, warn, or error (default info, or FOREGENT_LOG_LEVEL)")
 	if err := fs.Parse(args); err != nil {
-		return worker.Options{}, err
+		return worker.Options{}, 0, err
 	}
 	if *coordURL == "" {
-		return worker.Options{}, fmt.Errorf("--coordinator is required")
+		return worker.Options{}, 0, fmt.Errorf("--coordinator is required")
 	}
 	if *summaryInterval <= 0 {
-		return worker.Options{}, fmt.Errorf("--summary-interval must be positive (got %v)", *summaryInterval)
+		return worker.Options{}, 0, fmt.Errorf("--summary-interval must be positive (got %v)", *summaryInterval)
 	}
 	switch *summaryCLI {
 	case "claude", "none":
 	default:
-		return worker.Options{}, fmt.Errorf("--summary-cli must be %q or %q (got %q)", "claude", "none", *summaryCLI)
+		return worker.Options{}, 0, fmt.Errorf("--summary-cli must be %q or %q (got %q)", "claude", "none", *summaryCLI)
+	}
+	logLevel, err := resolveLogLevel(*logLevelFlag, flagWasSet(fs, "log-level"), getenv)
+	if err != nil {
+		return worker.Options{}, 0, err
 	}
 
 	return worker.Options{
@@ -213,10 +293,10 @@ func parseWorkerFlags(args []string, stderr io.Writer) (worker.Options, error) {
 			CLI:      *summaryCLI,
 			Model:    *summaryModel,
 		},
-	}, nil
+	}, logLevel, nil
 }
 
-func runWorker(args []string, logger *slog.Logger) error {
+func runWorker(args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
 		case "activity":
@@ -226,10 +306,11 @@ func runWorker(args []string, logger *slog.Logger) error {
 		}
 	}
 
-	opts, err := parseWorkerFlags(args, os.Stderr)
+	opts, logLevel, err := parseWorkerFlags(args, os.Stderr, os.Getenv)
 	if err != nil {
 		return err
 	}
+	logger := newLogger(os.Stderr, logLevel)
 
 	// Read and immediately scrub FOREGENT_WORKER_TOKEN from process env so Harnesses
 	// and hooks never inherit it.

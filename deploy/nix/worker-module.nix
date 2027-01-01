@@ -33,6 +33,8 @@ let
       cfg.summaryInterval
       "--summary-cli"
       cfg.summaryCli
+      "--log-level"
+      cfg.logLevel
     ]
     ++ lib.optionals (cfg.summaryModel != "") [ "--summary-model" cfg.summaryModel ]
     ++ lib.optionals (cfg.workerId != "") [ "--worker-id" cfg.workerId ]
@@ -100,6 +102,12 @@ in
       type = lib.types.str;
       default = "haiku";
       description = "Model ID passed to the headless summary CLI.";
+    };
+
+    logLevel = lib.mkOption {
+      type = lib.types.enum [ "debug" "info" "warn" "error" ];
+      default = "info";
+      description = "Worker log level (\"debug\", \"info\", \"warn\", or \"error\"). Overrides FOREGENT_LOG_LEVEL in environmentFile.";
     };
 
     tags = lib.mkOption {

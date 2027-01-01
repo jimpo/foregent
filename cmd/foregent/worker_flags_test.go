@@ -2,14 +2,17 @@ package main
 
 import (
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestParseWorkerFlags(t *testing.T) {
+	noEnv := func(string) string { return "" }
+
 	t.Run("defaults", func(t *testing.T) {
-		opts, err := parseWorkerFlags([]string{"--coordinator", "wss://coord.example.com/ws/worker"}, io.Discard)
+		opts, logLevel, err := parseWorkerFlags([]string{"--coordinator", "wss://coord.example.com/ws/worker"}, io.Discard, noEnv)
 		if err != nil {
 			t.Fatalf("parseWorkerFlags: %v", err)
 		}
@@ -22,15 +25,19 @@ func TestParseWorkerFlags(t *testing.T) {
 		if opts.Summary.Model != "haiku" {
 			t.Fatalf("Model = %q, want haiku", opts.Summary.Model)
 		}
+		if logLevel != slog.LevelInfo {
+			t.Fatalf("logLevel = %v, want info", logLevel)
+		}
 	})
 
 	t.Run("custom values and none CLI", func(t *testing.T) {
-		opts, err := parseWorkerFlags([]string{
+		opts, logLevel, err := parseWorkerFlags([]string{
 			"--coordinator", "wss://coord.example.com/ws/worker",
 			"--summary-interval", "45s",
 			"--summary-cli", "none",
 			"--summary-model", "sonnet",
-		}, io.Discard)
+			"--log-level", "DEBUG",
+		}, io.Discard, noEnv)
 		if err != nil {
 			t.Fatalf("parseWorkerFlags: %v", err)
 		}
@@ -43,12 +50,40 @@ func TestParseWorkerFlags(t *testing.T) {
 		if opts.Summary.Model != "sonnet" {
 			t.Fatalf("Model = %q, want sonnet", opts.Summary.Model)
 		}
+		if logLevel != slog.LevelDebug {
+			t.Fatalf("logLevel = %v, want debug", logLevel)
+		}
+	})
+
+	t.Run("log level env fallback and flag precedence", func(t *testing.T) {
+		envDebug := func(k string) string {
+			if k == "FOREGENT_LOG_LEVEL" {
+				return "debug"
+			}
+			return ""
+		}
+		_, logLevel, err := parseWorkerFlags([]string{"--coordinator", "wss://c/ws"}, io.Discard, envDebug)
+		if err != nil {
+			t.Fatalf("env fallback: %v", err)
+		}
+		if logLevel != slog.LevelDebug {
+			t.Fatalf("logLevel = %v, want debug", logLevel)
+		}
+
+		_, logLevel, err = parseWorkerFlags([]string{"--coordinator", "wss://c/ws", "--log-level", "error"}, io.Discard, envDebug)
+		if err != nil {
+			t.Fatalf("flag override: %v", err)
+		}
+		if logLevel != slog.LevelError {
+			t.Fatalf("logLevel = %v, want error", logLevel)
+		}
 	})
 
 	t.Run("validation errors", func(t *testing.T) {
 		cases := []struct {
 			name string
 			args []string
+			env  string
 			want string
 		}{
 			{
@@ -76,10 +111,33 @@ func TestParseWorkerFlags(t *testing.T) {
 				args: []string{"--coordinator", "wss://c/ws", "--summary-cli", ""},
 				want: "--summary-cli",
 			},
+			{
+				name: "invalid log level flag",
+				args: []string{"--coordinator", "wss://c/ws", "--log-level", "verbose"},
+				want: "--log-level",
+			},
+			{
+				name: "empty log level flag overrides valid env",
+				args: []string{"--coordinator", "wss://c/ws", "--log-level", ""},
+				env:  "debug",
+				want: "--log-level",
+			},
+			{
+				name: "invalid log level env",
+				args: []string{"--coordinator", "wss://c/ws"},
+				env:  "warning",
+				want: "FOREGENT_LOG_LEVEL",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := parseWorkerFlags(tc.args, io.Discard)
+				getenv := func(k string) string {
+					if k == "FOREGENT_LOG_LEVEL" {
+						return tc.env
+					}
+					return ""
+				}
+				_, _, err := parseWorkerFlags(tc.args, io.Discard, getenv)
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("err = %v, want substring %q", err, tc.want)
 				}
