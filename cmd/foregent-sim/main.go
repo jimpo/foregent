@@ -153,6 +153,7 @@ worker_tags = ["sim"]
 		Git:               gm,
 		Harnesses:         harnesses,
 		Logger:            logger,
+		Summary:           worker.SummaryConfig{CLI: "none"},
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "worker: %v\n", err)

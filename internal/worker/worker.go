@@ -39,6 +39,7 @@ type Options struct {
 	Harnesses         map[string]harness.Harness
 	Git               *GitManager
 	Logger            *slog.Logger
+	Summary           SummaryConfig
 }
 
 // Worker connects to the Coordinator over outbound WebSocket, manages local git
@@ -125,6 +126,23 @@ func New(opts Options) (*Worker, error) {
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
+	}
+	if opts.Summary.Interval < 0 {
+		return nil, fmt.Errorf("summary interval must not be negative: %v", opts.Summary.Interval)
+	}
+	if opts.Summary.Interval == 0 {
+		opts.Summary.Interval = DefaultSummaryInterval
+	}
+	if opts.Summary.CLI == "" {
+		opts.Summary.CLI = DefaultSummaryCLI
+	}
+	switch opts.Summary.CLI {
+	case "claude", "none":
+	default:
+		return nil, fmt.Errorf("unsupported summary CLI %q (want %q or %q)", opts.Summary.CLI, "claude", "none")
+	}
+	if opts.Summary.CLI == "claude" && opts.Summary.Model == "" {
+		opts.Summary.Model = DefaultSummaryModel
 	}
 	gm := opts.Git
 	if gm == nil {
@@ -526,6 +544,22 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 			Body:            body,
 		}
 	}
+	makeEventEphemeralThought := func(body string) protocol.TurnEventFrame {
+		return protocol.TurnEventFrame{
+			Type:            protocol.TypeTurnEvent,
+			LinearSessionID: f.LinearSessionID,
+			TurnID:          f.TurnID,
+			Seq:             at.nextSeq(),
+			Kind:            protocol.EventThought,
+			Ephemeral:       true,
+			Body:            body,
+		}
+	}
+
+	sum := newTurnSummarizer(turnCtx, w.opts.Summary, w.logger, func(body string) {
+		w.sendTurnEvent(makeEventEphemeralThought(body))
+	})
+	defer sum.Stop()
 
 	// Worker-side 1-behind assistant text buffer (ARCHITECTURE.md §5.3).
 	var textMu sync.Mutex
@@ -541,6 +575,8 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 	}
 
 	emit := func(ev harness.NormalizedEvent) {
+		sum.Record(ev)
+
 		textMu.Lock()
 		defer textMu.Unlock()
 
@@ -615,6 +651,8 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		return
 	}
 
+	sum.Start()
+
 	at.mu.Lock()
 	at.handle = handle
 	alreadyStopped := at.stopped
@@ -624,6 +662,7 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 	}
 
 	res, waitErr := handle.Wait()
+	sum.Stop()
 	if res.HarnessSessionID != "" {
 		sess.HarnessSessionID = res.HarnessSessionID
 	}

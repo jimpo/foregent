@@ -13,9 +13,9 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/jimpo/foregent/internal/config"
@@ -77,6 +77,11 @@ type e2eEnv struct {
 
 func setupE2E(t *testing.T, tomlCfg string, maxConcurrent int, fh *fakeHarness) *e2eEnv {
 	t.Helper()
+	return setupE2EWithSummary(t, tomlCfg, maxConcurrent, fh, worker.SummaryConfig{CLI: "none"})
+}
+
+func setupE2EWithSummary(t *testing.T, tomlCfg string, maxConcurrent int, fh *fakeHarness, summary worker.SummaryConfig) *e2eEnv {
+	t.Helper()
 	tmp := t.TempDir()
 	bare, err := sim.InitBareGitRepo(tmp, "demo")
 	if err != nil {
@@ -119,6 +124,7 @@ func setupE2E(t *testing.T, tomlCfg string, maxConcurrent int, fh *fakeHarness) 
 		MaxConcurrentRuns: maxConcurrent,
 		Git:               gm,
 		Harnesses:         map[string]harness.Harness{fh.Name(): fh},
+		Summary:           summary,
 	})
 	if err != nil {
 		t.Fatalf("worker.New: %v", err)
@@ -227,6 +233,7 @@ func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
 	var seenWorkDir string
 	var mu sync.Mutex
 
+	const wantSummary = "Inspecting the repository documentation."
 	longParam := strings.Repeat("p", 250)
 	fh := &fakeHarness{
 		name: "agy",
@@ -241,21 +248,19 @@ func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
 					emit(harness.NormalizedEvent{Kind: harness.EventText, Body: "Looking at README.md"})
 					emit(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "read_file", Parameter: "README.md"})
 					emit(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "  ", Parameter: longParam})
-					// Tool calls invoking `foregent worker activity` must be dropped so they never race with elicitations.
 					emit(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "run_command", Parameter: "foregent worker activity thought 'milestone'"})
 					emit(harness.NormalizedEvent{Kind: harness.EventActionEnd, ToolName: "read_file", Parameter: "README.md", Body: "# demo"})
 
-					// Wait for the 2 ephemeral action_starts to post before turn_done
+					// Wait for the periodic ephemeral summary thought to post before turn_done
 					// (since turn_done's durable response drops any still-queued ephemeral items).
 					waitCtx, cancelWait := context.WithTimeout(ctx, 3*time.Second)
 					_, err := env.sim.WaitForActivity(waitCtx, req.Env["FOREGENT_LINEAR_SESSION_ID"], func(list []sim.RecordedActivity) bool {
-						count := 0
 						for _, a := range list {
-							if a.Content["type"] == "action" {
-								count++
+							if a.Content["type"] == "thought" && a.Ephemeral != nil && *a.Ephemeral && a.Content["body"] == wantSummary {
+								return true
 							}
 						}
-						return count >= 2
+						return false
 					})
 					cancelWait()
 					if err != nil {
@@ -269,7 +274,13 @@ func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
 		},
 	}
 
-	env = setupE2E(t, singleRepoTOML, 2, fh)
+	env = setupE2EWithSummary(t, singleRepoTOML, 2, fh, worker.SummaryConfig{
+		Interval: 25 * time.Millisecond,
+		CLI:      "claude",
+		Run: func(ctx context.Context, prompt string) (string, error) {
+			return wantSummary, nil
+		},
+	})
 	iss := env.sim.CreateIssue(sim.CreateIssueOpts{
 		Identifier:  "JIM-10",
 		Title:       "Add widget",
@@ -302,45 +313,35 @@ func TestE2E_DelegationLifecycleAndActivityStreaming(t *testing.T) {
 		t.Fatalf("expected In Progress after delegation, got %+v", updated.State)
 	}
 
-	// Verify EventActionStart streams as ephemeral action (with "tool" fallback and
-	// 200-rune parameter truncation), while EventActionEnd and raw thought/text stay dropped.
+	// Verify Coordinator drops EventActionStart/EventActionEnd and raw EventThought/EventText,
+	// while posting the Worker's ephemeral summary thought with Ephemeral: true.
 	var types []string
 	var finalResp string
-	var actions []sim.RecordedActivity
+	var summaryThoughts []sim.RecordedActivity
 	for _, a := range acts {
 		tp, _ := a.Content["type"].(string)
 		types = append(types, tp)
 		if tp == "action" {
-			if a.Ephemeral == nil || !*a.Ephemeral {
-				t.Fatalf("expected action activity to be ephemeral, got %+v", a)
-			}
-			if _, hasResult := a.Content["result"]; hasResult {
-				t.Fatalf("unexpected action_end result in Linear action activity: %+v", a)
-			}
-			actions = append(actions, a)
+			t.Fatalf("expected zero action activities posted to Linear, got %+v", a)
 		}
 		if tp == "thought" {
-			if body, _ := a.Content["body"].(string); body == "Looking at README.md" {
+			body, _ := a.Content["body"].(string)
+			if body == "Looking at README.md" {
 				t.Fatalf("unexpected raw Harness thought posted to Linear: %+v", a)
+			}
+			if body == wantSummary {
+				if a.Ephemeral == nil || !*a.Ephemeral {
+					t.Fatalf("expected summary thought to be ephemeral, got %+v", a)
+				}
+				summaryThoughts = append(summaryThoughts, a)
 			}
 		}
 		if tp == "response" {
 			finalResp, _ = a.Content["body"].(string)
 		}
 	}
-	if len(actions) != 2 {
-		t.Fatalf("expected 2 ephemeral action activities, got %d (%+v)", len(actions), actions)
-	}
-	if actions[0].Content["action"] != "read_file" || actions[0].Content["parameter"] != "README.md" {
-		t.Fatalf("unexpected first action activity: %+v", actions[0].Content)
-	}
-	gotFallbackAction, _ := actions[1].Content["action"].(string)
-	gotTruncParam, _ := actions[1].Content["parameter"].(string)
-	if gotFallbackAction != "tool" {
-		t.Fatalf("expected empty ToolName fallback 'tool', got %q", gotFallbackAction)
-	}
-	if !strings.HasSuffix(gotTruncParam, "...") || utf8.RuneCountInString(gotTruncParam) > 203 {
-		t.Fatalf("expected truncated parameter <= 203 runes ending in '...', got %d runes: %q", utf8.RuneCountInString(gotTruncParam), gotTruncParam)
+	if len(summaryThoughts) == 0 {
+		t.Fatalf("expected at least 1 ephemeral summary thought %q, got activities=%+v", wantSummary, acts)
 	}
 	if finalResp != "All done!" {
 		t.Fatalf("final response = %q, want 'All done!' (activities=%+v)", finalResp, acts)
@@ -380,6 +381,9 @@ func TestE2E_ElicitationNotClobberedOnTurnDone(t *testing.T) {
 	var env *e2eEnv
 	var turnCount int
 	var mu sync.Mutex
+	var summaryCall atomic.Int32
+	const preElicitSummary = "Pre-elicitation summary."
+	const postElicitSummary = "Post-elicitation summary."
 	wantPlan := []linear.PlanEntry{
 		{Content: "Orient issue", Status: linear.PlanStatusCompleted},
 		{Content: "Ask clarifying question", Status: linear.PlanStatusInProgress},
@@ -399,13 +403,13 @@ func TestE2E_ElicitationNotClobberedOnTurnDone(t *testing.T) {
 					}
 					sessID := req.Env["FOREGENT_LINEAR_SESSION_ID"]
 
-					// Emit an EventActionStart before elicitation and wait until it lands
-					// in the simulator so we deterministically exercise both pre- and post-elicitation actions.
-					emit(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "before_elicit", Parameter: "README.md"})
+					// Trigger an ephemeral summary before elicitation and wait until it lands
+					// in the simulator so we deterministically exercise both pre- and post-elicitation checks.
+					emit(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "read_file", Parameter: "README.md"})
 					waitCtx, cancelWait := context.WithTimeout(ctx, 3*time.Second)
 					_, err := env.sim.WaitForActivity(waitCtx, sessID, func(list []sim.RecordedActivity) bool {
 						for _, a := range list {
-							if a.Content["type"] == "action" && a.Content["action"] == "before_elicit" {
+							if a.Content["type"] == "thought" && a.Content["body"] == preElicitSummary {
 								return true
 							}
 						}
@@ -446,15 +450,37 @@ func TestE2E_ElicitationNotClobberedOnTurnDone(t *testing.T) {
 						t.Errorf("direct elicitation HTTP status = %d", resp.StatusCode)
 					}
 
-					// Emit a late EventActionStart AFTER elicitation; must be skipped while awaitingInput.
-					emit(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "late_after_elicit", Parameter: "ignored"})
+					// Emit an event after elicitation so the summarizer emits a late ephemeral
+					// thought; wait for its AgentSessionStatus check (#2) before returning so
+					// turn_done doesn't drop it from the streamer queue before checking awaitingInput.
+					emit(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "edit_file", Parameter: "ignored.go"})
+					wait2Ctx, cancelWait2 := context.WithTimeout(ctx, 3*time.Second)
+					_, err = env.sim.WaitForStatusCheck(wait2Ctx, sessID, 2)
+					cancelWait2()
+					if err != nil {
+						return harness.RunResult{}, err
+					}
 					return harness.RunResult{HarnessSessionID: "t-elicit", FinalText: "Waiting for your answer."}, nil
 				},
 			}
 		},
 	}
 
-	env = setupE2E(t, singleRepoTOML, 2, fh)
+	env = setupE2EWithSummary(t, singleRepoTOML, 2, fh, worker.SummaryConfig{
+		Interval: 25 * time.Millisecond,
+		CLI:      "claude",
+		Run: func(ctx context.Context, prompt string) (string, error) {
+			switch summaryCall.Add(1) {
+			case 1:
+				return preElicitSummary, nil
+			case 2:
+				return postElicitSummary, nil
+			default:
+				<-ctx.Done()
+				return "", ctx.Err()
+			}
+		},
+	})
 	iss := env.sim.CreateIssue(sim.CreateIssueOpts{Identifier: "JIM-11", Title: "Needs clarification"})
 	sessID, err := env.sim.DelegateIssue(iss.Identifier)
 	if err != nil {
@@ -464,21 +490,24 @@ func TestE2E_ElicitationNotClobberedOnTurnDone(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	// Wait deterministically for all 3 AgentSessionStatus checks:
-	// 1. pre-elicitation EventActionStart (active -> posted)
-	// 2. late post-elicitation EventActionStart (awaitingInput -> skipped)
+	// 1. pre-elicitation ephemeral summary (active -> posted)
+	// 2. late post-elicitation ephemeral summary (awaitingInput -> skipped)
 	// 3. turn_done response (awaitingInput -> skipped)
 	if _, err := env.sim.WaitForStatusCheck(ctx, sessID, 3); err != nil {
-		t.Fatalf("expected 3 AgentSessionStatus checks (pre-action, late-action, turn_done): %v", err)
+		t.Fatalf("expected 3 AgentSessionStatus checks (pre-summary, late-summary, turn_done): %v", err)
 	}
 	acts := env.sim.Activities(sessID)
-	sawBeforeAction := false
+	sawPreSummary := false
 	sawElicit := false
 	for _, a := range acts {
-		if a.Content["type"] == "action" && a.Content["action"] == "before_elicit" {
-			sawBeforeAction = true
+		if a.Content["type"] == "thought" && a.Content["body"] == preElicitSummary {
+			if a.Ephemeral == nil || !*a.Ephemeral {
+				t.Fatalf("expected pre-elicitation summary to be ephemeral, got %+v", a)
+			}
+			sawPreSummary = true
 		}
-		if a.Content["type"] == "action" && a.Content["action"] == "late_after_elicit" {
-			t.Fatalf("expected late EventActionStart not to clobber elicitation, got activities=%+v", acts)
+		if a.Content["type"] == "thought" && a.Content["body"] == postElicitSummary {
+			t.Fatalf("expected late ephemeral summary not to clobber elicitation, got activities=%+v", acts)
 		}
 		if a.Content["type"] == "elicitation" {
 			sawElicit = true
@@ -487,8 +516,8 @@ func TestE2E_ElicitationNotClobberedOnTurnDone(t *testing.T) {
 			t.Fatalf("expected turn_done not to clobber elicitation with response, got activities=%+v", acts)
 		}
 	}
-	if !sawBeforeAction || !sawElicit {
-		t.Fatalf("expected before_elicit action (%v) and elicitation (%v), got %+v", sawBeforeAction, sawElicit, acts)
+	if !sawPreSummary || !sawElicit {
+		t.Fatalf("expected pre-elicitation summary (%v) and elicitation (%v), got %+v", sawPreSummary, sawElicit, acts)
 	}
 
 	plans := env.sim.PlanUpdates(sessID)
@@ -837,6 +866,7 @@ func TestE2E_CoordinatorRestartUnackedReplayAndGraceWindow(t *testing.T) {
 		MaxConcurrentRuns: 2,
 		Git:               gm,
 		Harnesses:         map[string]harness.Harness{"agy": fh},
+		Summary:           worker.SummaryConfig{CLI: "none"},
 	})
 	if err != nil {
 		t.Fatal(err)

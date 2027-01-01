@@ -29,7 +29,12 @@ let
       cfg.workRoot
       "--max-concurrent-runs"
       (toString cfg.maxConcurrentRuns)
+      "--summary-interval"
+      cfg.summaryInterval
+      "--summary-cli"
+      cfg.summaryCli
     ]
+    ++ lib.optionals (cfg.summaryModel != "") [ "--summary-model" cfg.summaryModel ]
     ++ lib.optionals (cfg.workerId != "") [ "--worker-id" cfg.workerId ]
     ++ lib.optionals (cfg.tags != [ ]) [ "--tags" (lib.concatStringsSep "," cfg.tags) ];
 
@@ -77,6 +82,24 @@ in
       type = lib.types.ints.positive;
       default = 3;
       description = "Maximum concurrent Harness Turns on this Worker.";
+    };
+
+    summaryInterval = lib.mkOption {
+      type = lib.types.str;
+      default = "30s";
+      description = "Interval between periodic ephemeral Turn summaries (Go duration string).";
+    };
+
+    summaryCli = lib.mkOption {
+      type = lib.types.enum [ "claude" "none" ];
+      default = "claude";
+      description = "Headless summarizer CLI backend (\"claude\" or \"none\").";
+    };
+
+    summaryModel = lib.mkOption {
+      type = lib.types.str;
+      default = "haiku";
+      description = "Model ID passed to the headless summary CLI.";
     };
 
     tags = lib.mkOption {

@@ -95,6 +95,7 @@ type TurnEventFrame struct {
 	TurnID          string `json:"turn_id"`
 	Seq             int64  `json:"seq"`
 	Kind            string `json:"kind"`
+	Ephemeral       bool   `json:"ephemeral,omitempty"`
 	ToolName        string `json:"tool_name,omitempty"`
 	ToolCallID      string `json:"tool_call_id,omitempty"`
 	Parameter       string `json:"parameter,omitempty"`

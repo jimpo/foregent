@@ -353,6 +353,7 @@ func TestE2E_CrossHarnessRoutingOnSameWorker(t *testing.T) {
 			"agy":    mkHarness("agy"),
 			"claude": mkHarness("claude"),
 		},
+		Summary: worker.SummaryConfig{CLI: "none"},
 	})
 	if err != nil {
 		t.Fatal(err)
