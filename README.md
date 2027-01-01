@@ -27,6 +27,7 @@ export GITHUB_WEBHOOK_SECRET=...       # optional inbound GitHub webhook HMAC se
 # export GITHUB_INSTALLATION_ID=...    # optional override; otherwise auto-discovered per repo owner
 export WORKER_TOKENS=...               # comma-separated static Bearer tokens (required)
 export STATUS_TOKEN=...                # optional Bearer token for GET /api/status
+# export FOREGENT_LOG_LEVEL=info       # optional log level (debug, info, warn, error); overridden by --log-level
 
 ./bin/foregent coordinator --config deploy/config.example.toml --listen :8080
 ```
@@ -35,6 +36,7 @@ export STATUS_TOKEN=...                # optional Bearer token for GET /api/stat
 
 ```bash
 export FOREGENT_WORKER_TOKEN=...   # scrubbed from env before spawning Harnesses
+# export FOREGENT_LOG_LEVEL=info   # optional log level (debug, info, warn, error); overridden by --log-level
 # GitHub installation tokens and git author identity are injected per-Turn by the Coordinator.
 
 ./bin/foregent worker \
