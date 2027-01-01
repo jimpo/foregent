@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -644,3 +645,356 @@ type testStreamHandle struct {
 func (*testStreamHandle) Steer(context.Context, string) error { return nil }
 func (*testStreamHandle) Stop(context.Context) error          { return nil }
 func (h *testStreamHandle) Wait() (harness.RunResult, error)  { return h.waitFn() }
+
+type capturedWorkerLog struct {
+	Level   slog.Level
+	Message string
+	Attrs   map[string]any
+}
+
+type workerCaptureHandler struct {
+	minLevel slog.Level
+	mu       *sync.Mutex
+	records  *[]capturedWorkerLog
+	attrs    []slog.Attr
+}
+
+func newWorkerCaptureHandler(minLevel slog.Level) *workerCaptureHandler {
+	return &workerCaptureHandler{
+		minLevel: minLevel,
+		mu:       &sync.Mutex{},
+		records:  &[]capturedWorkerLog{},
+	}
+}
+
+func (h *workerCaptureHandler) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= h.minLevel
+}
+
+func (h *workerCaptureHandler) Handle(_ context.Context, r slog.Record) error {
+	attrs := make(map[string]any)
+	for _, a := range h.attrs {
+		attrs[a.Key] = a.Value.Any()
+	}
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	*h.records = append(*h.records, capturedWorkerLog{
+		Level:   r.Level,
+		Message: r.Message,
+		Attrs:   attrs,
+	})
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *workerCaptureHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	next := make([]slog.Attr, 0, len(h.attrs)+len(attrs))
+	next = append(next, h.attrs...)
+	next = append(next, attrs...)
+	return &workerCaptureHandler{
+		minLevel: h.minLevel,
+		mu:       h.mu,
+		records:  h.records,
+		attrs:    next,
+	}
+}
+
+func (h *workerCaptureHandler) WithGroup(_ string) slog.Handler {
+	return h
+}
+
+func (h *workerCaptureHandler) Records() []capturedWorkerLog {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]capturedWorkerLog, len(*h.records))
+	copy(out, *h.records)
+	return out
+}
+
+func findLogRecord(recs []capturedWorkerLog, level slog.Level, msg string) (capturedWorkerLog, bool) {
+	for _, r := range recs {
+		if r.Level == level && r.Message == msg {
+			return r, true
+		}
+	}
+	return capturedWorkerLog{}, false
+}
+
+func TestTurnSummarizer_Logging(t *testing.T) {
+	t.Run("CLI error warns once then drops to debug with scoped attrs", func(t *testing.T) {
+		h := newWorkerCaptureHandler(slog.LevelDebug)
+		scopedLogger := slog.New(h).With("issue", "JIM-301", "turn_id", "turn-301")
+
+		sum := newTurnSummarizer(context.Background(), SummaryConfig{
+			CLI: "claude",
+			Run: func(ctx context.Context, prompt string) (string, error) {
+				return "", errors.New("claude crashed")
+			},
+		}, scopedLogger, func(string) {})
+
+		sum.Record(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "Edit", Parameter: "a.go"})
+		sum.runTick()
+		sum.Record(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "Bash", Parameter: "go test ./..."})
+		sum.runTick()
+
+		recs := h.Records()
+		warnCount := 0
+		debugErrCount := 0
+		emitCount := 0
+		for _, r := range recs {
+			if r.Message == "turn summarizer CLI failed; using deterministic fallback" {
+				if r.Attrs["issue"] != "JIM-301" || r.Attrs["turn_id"] != "turn-301" || r.Attrs["reason"] != "cli_error" {
+					t.Fatalf("missing scoped attrs or reason on CLI failure log: %+v", r)
+				}
+				switch r.Level {
+				case slog.LevelWarn:
+					warnCount++
+				case slog.LevelDebug:
+					debugErrCount++
+				}
+			}
+			if r.Level == slog.LevelDebug && r.Message == "turn summarizer emitting summary" && r.Attrs["source"] == "fallback" {
+				emitCount++
+			}
+		}
+		if warnCount != 1 || debugErrCount != 1 {
+			t.Fatalf("warnCount=%d debugErrCount=%d, want 1 and 1 (recs=%+v)", warnCount, debugErrCount, recs)
+		}
+		if emitCount != 2 {
+			t.Fatalf("emitCount=%d, want 2", emitCount)
+		}
+	})
+
+	t.Run("empty CLI output warns once then drops to debug and falls back", func(t *testing.T) {
+		h := newWorkerCaptureHandler(slog.LevelDebug)
+		scopedLogger := slog.New(h).With("issue", "JIM-302", "turn_id", "turn-302")
+
+		sum := newTurnSummarizer(context.Background(), SummaryConfig{
+			CLI: "claude",
+			Run: func(ctx context.Context, prompt string) (string, error) {
+				return "   \n\t  ", nil
+			},
+		}, scopedLogger, func(string) {})
+
+		sum.Record(harness.NormalizedEvent{Kind: harness.EventError, Body: "failed"})
+		sum.runTick()
+		sum.Record(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "Edit", Parameter: "b.go"})
+		sum.runTick()
+
+		recs := h.Records()
+		warnCount := 0
+		debugEmptyCount := 0
+		for _, r := range recs {
+			if r.Message == "turn summarizer CLI returned empty output; using deterministic fallback" {
+				if r.Attrs["issue"] != "JIM-302" || r.Attrs["turn_id"] != "turn-302" || r.Attrs["reason"] != "empty_output" {
+					t.Fatalf("missing scoped attrs or reason on empty output log: %+v", r)
+				}
+				switch r.Level {
+				case slog.LevelWarn:
+					warnCount++
+				case slog.LevelDebug:
+					debugEmptyCount++
+				}
+			}
+		}
+		if warnCount != 1 || debugEmptyCount != 1 {
+			t.Fatalf("warnCount=%d debugEmptyCount=%d, want 1 and 1 (recs=%+v)", warnCount, debugEmptyCount, recs)
+		}
+	})
+
+	t.Run("idle skip, cli_none fallback, and claude success debug logs", func(t *testing.T) {
+		h := newWorkerCaptureHandler(slog.LevelDebug)
+		logger := slog.New(h)
+
+		sumNone := newTurnSummarizer(context.Background(), SummaryConfig{CLI: "none"}, logger, func(string) {})
+		sumNone.runTick() // idle
+		sumNone.Record(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "read_file", Parameter: "a.go"})
+		sumNone.runTick() // cli_none
+
+		sumCLI := newTurnSummarizer(context.Background(), SummaryConfig{
+			CLI: "claude",
+			Run: func(ctx context.Context, prompt string) (string, error) {
+				return "Reading code.", nil
+			},
+		}, logger, func(string) {})
+		sumCLI.Record(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "read_file", Parameter: "a.go"})
+		sumCLI.runTick()
+
+		recs := h.Records()
+		if _, ok := findLogRecord(recs, slog.LevelDebug, "turn summarizer tick skipped: idle"); !ok {
+			t.Fatalf("missing idle skip debug log: %+v", recs)
+		}
+		fbRec, ok := findLogRecord(recs, slog.LevelDebug, "turn summarizer used deterministic fallback")
+		if !ok || fbRec.Attrs["reason"] != "cli_none" {
+			t.Fatalf("missing cli_none fallback debug log: %+v", recs)
+		}
+		okRec, ok := findLogRecord(recs, slog.LevelDebug, "turn summarizer CLI succeeded")
+		if !ok {
+			t.Fatalf("missing CLI succeeded debug log: %+v", recs)
+		}
+		if _, hasDuration := okRec.Attrs["duration"]; !hasDuration {
+			t.Fatalf("CLI succeeded log missing duration: %+v", okRec)
+		}
+		if okRec.Attrs["summary_len"] != int64(len("Reading code.")) {
+			t.Fatalf("summary_len = %v (%T), want %d", okRec.Attrs["summary_len"], okRec.Attrs["summary_len"], len("Reading code."))
+		}
+		emitCLI := false
+		for _, r := range recs {
+			if r.Level == slog.LevelDebug && r.Message == "turn summarizer emitting summary" && r.Attrs["source"] == "cli" {
+				emitCLI = true
+			}
+		}
+		if !emitCLI {
+			t.Fatalf("missing emitting summary debug log for CLI source: %+v", recs)
+		}
+	})
+}
+
+func TestWorkerTurn_StructuredLoggingEndToEnd(t *testing.T) {
+	tmp := t.TempDir()
+	bare := initBareRepo(t, tmp)
+	workRoot := filepath.Join(tmp, "workroot")
+	gm := NewGitManager(workRoot)
+	gm.RepoURLFunc = func(string) string { return bare }
+
+	h := newWorkerCaptureHandler(slog.LevelDebug)
+	logger := slog.New(h)
+
+	gotDone := make(chan struct{})
+	gotSummary := make(chan struct{})
+	var summaryOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		ctx := r.Context()
+		if _, _, err := ws.Read(ctx); err != nil {
+			return
+		}
+		startBytes, _ := protocol.MarshalFrame(protocol.StartTurnFrame{
+			Type:            protocol.TypeStartTurn,
+			LinearSessionID: "sess-log",
+			TurnID:          "turn-log",
+			IssueKey:        "JIM-356",
+			IsInitial:       true,
+			Prompt:          "go",
+			RepoSpec: protocol.RepoSpec{
+				Name:          "demo",
+				GitHub:        "jimpo/demo",
+				DefaultBranch: "main",
+				MergePolicy:   "pr",
+			},
+			BranchName: "jim-356",
+			BaseBranch: "main",
+			Harness:    "agy",
+			Model:      "m1",
+		})
+		_ = ws.Write(ctx, websocket.MessageText, startBytes)
+
+		for {
+			_, data, err := ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			var env protocol.Envelope
+			if err := json.Unmarshal(data, &env); err != nil {
+				continue
+			}
+			switch env.Type {
+			case protocol.TypeTurnEvent:
+				var ev protocol.TurnEventFrame
+				if err := json.Unmarshal(data, &ev); err == nil {
+					if ev.Kind == protocol.EventThought && ev.Ephemeral {
+						summaryOnce.Do(func() { close(gotSummary) })
+					}
+					ackBytes, _ := protocol.MarshalFrame(protocol.AckFrame{Type: protocol.TypeAck, TurnID: ev.TurnID, Seq: ev.Seq})
+					_ = ws.Write(ctx, websocket.MessageText, ackBytes)
+				}
+			case protocol.TypeTurnDone:
+				var d protocol.TurnDoneFrame
+				if err := json.Unmarshal(data, &d); err == nil {
+					ackBytes, _ := protocol.MarshalFrame(protocol.AckFrame{Type: protocol.TypeAck, TurnID: d.TurnID, Seq: d.Seq})
+					_ = ws.Write(ctx, websocket.MessageText, ackBytes)
+					close(gotDone)
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	th := &testStreamHarness{
+		run: func(ctx context.Context, req harness.RunRequest, emit func(harness.NormalizedEvent)) harness.RunHandle {
+			return &testStreamHandle{
+				waitFn: func() (harness.RunResult, error) {
+					emit(harness.NormalizedEvent{Kind: harness.EventActionStart, ToolName: "Edit", Parameter: "main.go"})
+					<-gotSummary
+					return harness.RunResult{HarnessSessionID: "h-log", FinalText: "Done"}, nil
+				},
+			}
+		},
+	}
+
+	wk, err := New(Options{
+		WorkerID:       "w-log",
+		CoordinatorURL: "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/worker",
+		WorkRoot:       workRoot,
+		Git:            gm,
+		Logger:         logger,
+		Harnesses:      map[string]harness.Harness{"agy": th},
+		Summary: SummaryConfig{
+			Interval: 15 * time.Millisecond,
+			CLI:      "claude",
+			Run: func(ctx context.Context, prompt string) (string, error) {
+				return "", errors.New("summarizer unavailable")
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wkCtx, cancelWk := context.WithCancel(context.Background())
+	wkDone := make(chan error, 1)
+	go func() { wkDone <- wk.Run(wkCtx) }()
+	defer func() {
+		cancelWk()
+		<-wkDone
+	}()
+
+	select {
+	case <-gotDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for TurnDoneFrame")
+	}
+
+	recs := h.Records()
+	startRec, ok := findLogRecord(recs, slog.LevelInfo, "turn started")
+	if !ok {
+		t.Fatalf("missing INFO turn started log: %+v", recs)
+	}
+	if startRec.Attrs["issue"] != "JIM-356" || startRec.Attrs["turn_id"] != "turn-log" || startRec.Attrs["harness"] != "agy" {
+		t.Fatalf("unexpected turn started attrs: %+v", startRec.Attrs)
+	}
+
+	doneRec, ok := findLogRecord(recs, slog.LevelInfo, "turn completed")
+	if !ok {
+		t.Fatalf("missing INFO turn completed log: %+v", recs)
+	}
+	if doneRec.Attrs["issue"] != "JIM-356" || doneRec.Attrs["turn_id"] != "turn-log" || doneRec.Attrs["harness"] != "agy" || doneRec.Attrs["status"] != protocol.StatusCompleted {
+		t.Fatalf("unexpected turn completed attrs: %+v", doneRec.Attrs)
+	}
+
+	sumWarn, ok := findLogRecord(recs, slog.LevelWarn, "turn summarizer CLI failed; using deterministic fallback")
+	if !ok {
+		t.Fatalf("missing summarizer WARN log: %+v", recs)
+	}
+	if sumWarn.Attrs["issue"] != "JIM-356" || sumWarn.Attrs["turn_id"] != "turn-log" {
+		t.Fatalf("summarizer WARN missing scoped issue/turn_id: %+v", sumWarn.Attrs)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -45,6 +46,7 @@ type AppAuthOptions struct {
 	PrivateKeyPEM  string // required PKCS#1 or PKCS#8 RSA PEM (supports literal \n escapes)
 	InstallationID int64  // optional override; 0 means auto-discover per repo owner
 	HTTPClient     *http.Client
+	Logger         *slog.Logger
 }
 
 type cachedToken struct {
@@ -61,6 +63,7 @@ type AppAuth struct {
 	privateKey     *rsa.PrivateKey
 	installationID int64
 	httpClient     *http.Client
+	logger         *slog.Logger
 	now            func() time.Time
 	refreshMargin  time.Duration
 
@@ -139,6 +142,10 @@ func NewAppAuth(opts AppAuthOptions) (*AppAuth, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 
 	return &AppAuth{
 		apiURL:         strings.TrimRight(apiURL, "/"),
@@ -146,6 +153,7 @@ func NewAppAuth(opts AppAuthOptions) (*AppAuth, error) {
 		privateKey:     key,
 		installationID: opts.InstallationID,
 		httpClient:     httpClient,
+		logger:         logger,
 		now:            time.Now,
 		refreshMargin:  defaultTokenRefreshMargin,
 		installations:  make(map[string]int64),
@@ -296,6 +304,7 @@ func (a *AppAuth) anyInstallationTokenLocked(ctx context.Context) string {
 	if a.installationID > 0 {
 		tok, err := a.tokenForInstallationLocked(ctx, a.installationID)
 		if err != nil {
+			a.logger.Warn("failed to mint github installation token for bot identity lookup; falling back to unauthenticated request", "err", err)
 			return ""
 		}
 		return tok
@@ -303,6 +312,7 @@ func (a *AppAuth) anyInstallationTokenLocked(ctx context.Context) string {
 
 	if !a.installationsLoaded {
 		if err := a.loadInstallationsLocked(ctx); err != nil {
+			a.logger.Warn("failed to list github app installations for bot identity lookup; falling back to unauthenticated request", "err", err)
 			return ""
 		}
 	}
@@ -318,6 +328,7 @@ func (a *AppAuth) anyInstallationTokenLocked(ctx context.Context) string {
 	}
 	tok, err := a.tokenForInstallationLocked(ctx, lowestID)
 	if err != nil {
+		a.logger.Warn("failed to mint github installation token for bot identity lookup; falling back to unauthenticated request", "err", err)
 		return ""
 	}
 	return tok
@@ -443,6 +454,7 @@ func (a *AppAuth) tokenForInstallationLocked(ctx context.Context, instID int64) 
 		expiresAt:     expiresAt,
 		refreshMargin: margin,
 	}
+	a.logger.Debug("minted github installation token", "installation_id", instID, "expires_at", expiresAt.UTC().Format(time.RFC3339))
 	return parsed.Token, nil
 }
 

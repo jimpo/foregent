@@ -169,7 +169,9 @@ func runCoordinator(args []string) error {
 
 	linearAPIURL := os.Getenv("LINEAR_API_URL")
 	tokens := linear.NewTokenProvider(linearAPIURL, os.Getenv("LINEAR_CLIENT_ID"), os.Getenv("LINEAR_CLIENT_SECRET"), nil)
+	tokens.Logger = logger
 	linearClient := linear.NewClient(linearAPIURL, tokens, nil)
+	linearClient.Logger = logger
 	linearCtx, linearCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	viewerID, err := linearClient.ViewerID(linearCtx)
 	linearCancel()
@@ -178,7 +180,7 @@ func runCoordinator(args []string) error {
 	}
 	logger.Info("linear app authenticated", "viewer_id", viewerID)
 
-	ghAuth, err := loadGitHubAppAuth()
+	ghAuth, err := loadGitHubAppAuth(logger)
 	if err != nil {
 		return err
 	}
@@ -230,7 +232,11 @@ func runCoordinator(args []string) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("foregent coordinator listening", "addr", flags.listenAddr)
+		logger.Info("foregent coordinator listening",
+			"addr", flags.listenAddr,
+			"log_level", effectiveLogLevel(logger),
+			"repos", len(cfg.Repos),
+		)
 		errCh <- srv.ListenAndServe()
 	}()
 
@@ -337,8 +343,40 @@ func runWorker(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	logger.Info("foregent worker starting", "coordinator", opts.CoordinatorURL, "max_concurrent_runs", opts.MaxConcurrentRuns)
+	logWorkerStartup(logger, opts)
 	return wk.Run(ctx)
+}
+
+func effectiveLogLevel(logger *slog.Logger) string {
+	if logger == nil {
+		return "info"
+	}
+	ctx := context.Background()
+	switch {
+	case logger.Enabled(ctx, slog.LevelDebug):
+		return "debug"
+	case logger.Enabled(ctx, slog.LevelInfo):
+		return "info"
+	case logger.Enabled(ctx, slog.LevelWarn):
+		return "warn"
+	default:
+		return "error"
+	}
+}
+
+func logWorkerStartup(logger *slog.Logger, opts worker.Options) {
+	if logger == nil {
+		return
+	}
+	effSummary := opts.Summary.Effective()
+	logger.Info("foregent worker starting",
+		"coordinator", opts.CoordinatorURL,
+		"max_concurrent_runs", opts.MaxConcurrentRuns,
+		"log_level", effectiveLogLevel(logger),
+		"summary_cli", effSummary.CLI,
+		"summary_model", effSummary.Model,
+		"summary_interval", effSummary.Interval,
+	)
 }
 
 func linearSessionEnv() (sessionID, apiToken string, err error) {
@@ -561,7 +599,7 @@ func parsePlanJSON(data []byte) ([]linear.PlanEntry, error) {
 	return entries, nil
 }
 
-func loadGitHubAppAuth() (*github.AppAuth, error) {
+func loadGitHubAppAuth(logger *slog.Logger) (*github.AppAuth, error) {
 	appID := strings.TrimSpace(os.Getenv("GITHUB_APP_ID"))
 	keyPEM := os.Getenv("GITHUB_APP_PRIVATE_KEY")
 	keyFile := strings.TrimSpace(os.Getenv("GITHUB_APP_PRIVATE_KEY_FILE"))
@@ -601,6 +639,7 @@ func loadGitHubAppAuth() (*github.AppAuth, error) {
 		AppID:          appID,
 		PrivateKeyPEM:  keyPEM,
 		InstallationID: instID,
+		Logger:         logger,
 	})
 }
 

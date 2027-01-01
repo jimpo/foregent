@@ -113,6 +113,7 @@ type connectedWorker struct {
 	activeTurns       map[string]string // turnID -> issueKey
 	sendCh            chan []byte
 	cancel            context.CancelFunc
+	logger            *slog.Logger
 	closed            bool
 }
 
@@ -124,12 +125,18 @@ func (w *connectedWorker) enqueueLocked(frame any) bool {
 	}
 	data, err := protocol.MarshalFrame(frame)
 	if err != nil {
+		if w.logger != nil {
+			w.logger.Warn("failed to marshal worker frame", "worker", w.id, "err", err)
+		}
 		return false
 	}
 	select {
 	case w.sendCh <- data:
 		return true
 	default:
+		if w.logger != nil {
+			w.logger.Warn("worker send queue full; closing connection", "worker", w.id)
+		}
 		w.closed = true
 		if w.cancel != nil {
 			w.cancel()
@@ -238,6 +245,11 @@ func New(opts Options) *Coordinator {
 		}
 	}
 
+	var poster ActivityPoster
+	if opts.LinearClient != nil {
+		poster = opts.LinearClient
+	}
+
 	c := &Coordinator{
 		cfg:              opts.Config,
 		linear:           opts.LinearClient,
@@ -249,7 +261,7 @@ func New(opts Options) *Coordinator {
 		startedAt:        time.Now(),
 		logger:           opts.Logger,
 		deduper:          linear.NewDeduper(256),
-		streamer:         NewSessionStreamer(opts.LinearClient, opts.Logger),
+		streamer:         NewSessionStreamer(poster, opts.Logger),
 		githubHandler:    opts.GitHubHandler,
 		githubAuth:       opts.GitHubAuth,
 		workers:          make(map[string]*connectedWorker),
@@ -486,6 +498,7 @@ func (c *Coordinator) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	}
 	tok := bearerToken(r.Header.Get("Authorization"))
 	if _, ok := c.workerTokens[tok]; !ok {
+		c.logger.Warn("rejected unauthorized worker websocket connection", "remote_addr", r.RemoteAddr)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -525,6 +538,7 @@ func (c *Coordinator) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		activeTurns:       make(map[string]string),
 		sendCh:            make(chan []byte, 256),
 		cancel:            cancelConn,
+		logger:            c.logger,
 	}
 
 	reportedIssues, unknownToRun := c.reconcileRegister(wk, reg)
@@ -546,6 +560,7 @@ func (c *Coordinator) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 				err := ws.Write(wctx, websocket.MessageText, data)
 				cancel()
 				if err != nil {
+					c.logger.Debug("worker websocket write failed", "worker", wk.id, "err", err)
 					cancelConn()
 					return
 				}
@@ -554,6 +569,7 @@ func (c *Coordinator) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 				err := ws.Ping(pctx)
 				cancel()
 				if err != nil {
+					c.logger.Debug("worker websocket ping failed", "worker", wk.id, "err", err)
 					cancelConn()
 					return
 				}
@@ -583,6 +599,7 @@ func (c *Coordinator) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	for {
 		_, data, err := ws.Read(connCtx)
 		if err != nil {
+			c.logger.Debug("worker websocket read closed", "worker", wk.id, "err", err)
 			return
 		}
 		c.handleWorkerFrame(wk.id, data)
@@ -601,6 +618,14 @@ func (c *Coordinator) reconcileRegister(wk *connectedWorker, reg protocol.Regist
 		}
 	}
 	c.workers[wk.id] = wk
+	c.logger.Info("worker registered",
+		"worker", wk.id,
+		"harnesses", reg.Harnesses,
+		"max_concurrent_runs", wk.maxConcurrentRuns,
+		"sessions", len(reg.Sessions),
+		"unacked_events", len(reg.UnackedEvents),
+		"unacked_done", len(reg.UnackedDone),
+	)
 
 	pendingCleanupKeys := make(map[string]bool)
 	for _, cl := range c.pendingCleanups[wk.id] {
@@ -718,7 +743,7 @@ func (c *Coordinator) reconcileRegister(wk *connectedWorker, reg protocol.Regist
 			}, nil)
 			continue
 		}
-		c.logger.Info("resending lost start_turn after reconnect", "worker", wk.id, "turn_id", turnID)
+		c.logger.Info("resending lost start_turn after reconnect", "worker", wk.id, "issue", disp.frame.IssueKey, "turn_id", turnID, "session", disp.frame.LinearSessionID)
 		wk.activeTurns[turnID] = disp.frame.IssueKey
 		if is := c.issues[disp.frame.IssueKey]; is != nil {
 			is.activeTurnID = turnID
@@ -764,6 +789,7 @@ func (c *Coordinator) reconcileTerminalIssues(issueKeys []string) {
 	for _, key := range issueKeys {
 		issue, err := c.linear.FetchIssue(ctx, key)
 		if err != nil {
+			c.logger.Warn("failed to fetch issue during terminal reconciliation", "issue", key, "err", err)
 			continue
 		}
 		if linear.IsTerminalState(issue.State.Type) {
@@ -791,34 +817,45 @@ func (c *Coordinator) reconcileTerminalIssues(issueKeys []string) {
 func (c *Coordinator) handleWorkerFrame(workerID string, raw []byte) {
 	var env protocol.Envelope
 	if err := json.Unmarshal(raw, &env); err != nil {
+		c.logger.Warn("invalid worker frame", "worker", workerID, "err", err)
 		return
 	}
 	switch env.Type {
 	case protocol.TypeTurnEvent:
 		var ev protocol.TurnEventFrame
-		if err := json.Unmarshal(raw, &ev); err == nil {
-			c.mu.Lock()
-			c.handleTurnEventLocked(workerID, ev)
-			c.mu.Unlock()
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			c.logger.Warn("failed to decode worker frame", "worker", workerID, "type", env.Type, "err", err)
+			return
 		}
+		c.mu.Lock()
+		c.handleTurnEventLocked(workerID, ev)
+		c.mu.Unlock()
 	case protocol.TypeTurnDone:
 		var done protocol.TurnDoneFrame
-		if err := json.Unmarshal(raw, &done); err == nil {
-			c.mu.Lock()
-			c.handleTurnDoneLocked(workerID, done, true)
-			c.mu.Unlock()
+		if err := json.Unmarshal(raw, &done); err != nil {
+			c.logger.Warn("failed to decode worker frame", "worker", workerID, "type", env.Type, "err", err)
+			return
 		}
+		c.mu.Lock()
+		c.handleTurnDoneLocked(workerID, done, true)
+		c.mu.Unlock()
 	case protocol.TypeSteerResult:
 		var sr protocol.SteerResultFrame
-		if err := json.Unmarshal(raw, &sr); err == nil {
-			c.handleSteerResult(sr)
+		if err := json.Unmarshal(raw, &sr); err != nil {
+			c.logger.Warn("failed to decode worker frame", "worker", workerID, "type", env.Type, "err", err)
+			return
 		}
+		c.handleSteerResult(sr)
+	default:
+		c.logger.Warn("unknown frame type from worker", "worker", workerID, "type", env.Type)
 	}
 }
 
 func (c *Coordinator) handleTurnEventLocked(workerID string, ev protocol.TurnEventFrame) {
+	issueKey := c.sessionIndex[ev.LinearSessionID]
 	key := turnSeqKey{turnID: ev.TurnID, seq: ev.Seq, isDone: false}
 	if posted, seen := c.inflightSeqs[key]; seen {
+		c.logger.Debug("ignoring duplicate turn event", "worker", workerID, "issue", issueKey, "turn_id", ev.TurnID, "session", ev.LinearSessionID, "seq", ev.Seq, "already_posted", posted)
 		if posted {
 			c.sendAckLocked(workerID, ev.TurnID, ev.Seq)
 		}
@@ -832,6 +869,7 @@ func (c *Coordinator) handleTurnEventLocked(workerID string, ev protocol.TurnEve
 	case protocol.EventThought:
 		if ev.Ephemeral {
 			if body := strings.TrimSpace(ev.Body); body != "" {
+				c.logger.Debug("accepting ephemeral thought", "worker", workerID, "issue", issueKey, "turn_id", ev.TurnID, "session", ev.LinearSessionID, "seq", ev.Seq, "body_len", len(body))
 				input.Ephemeral = boolPtr(true)
 				input.Content = map[string]any{"type": "thought", "body": body}
 				c.inflightSeqs[key] = false
@@ -840,12 +878,16 @@ func (c *Coordinator) handleTurnEventLocked(workerID string, ev protocol.TurnEve
 				})
 				return
 			}
+			c.logger.Debug("dropping ephemeral thought", "reason", "empty_body", "worker", workerID, "issue", issueKey, "turn_id", ev.TurnID, "session", ev.LinearSessionID, "seq", ev.Seq)
+		} else {
+			c.logger.Debug("dropping thought event", "reason", "non_ephemeral", "worker", workerID, "issue", issueKey, "turn_id", ev.TurnID, "session", ev.LinearSessionID, "seq", ev.Seq)
 		}
 		// Raw non-ephemeral Harness thoughts and empty bodies are dropped (acked immediately).
 		// Already holding c.mu: use sendAckLocked to avoid re-entrant deadlock!
 		c.sendAckLocked(workerID, ev.TurnID, ev.Seq)
 		return
 	case protocol.EventError:
+		c.logger.Debug("accepting turn error event", "worker", workerID, "issue", issueKey, "turn_id", ev.TurnID, "session", ev.LinearSessionID, "seq", ev.Seq)
 		input.Content = map[string]any{"type": "error", "body": ev.Body}
 	default:
 		// EventActionStart, EventActionEnd, and unknown kinds are intentionally
@@ -853,6 +895,7 @@ func (c *Coordinator) handleTurnEventLocked(workerID string, ev protocol.TurnEve
 		// Ephemeral EventThought frames, and the lead agent posts milestones via
 		// `foregent worker activity`.
 		// Already holding c.mu: use sendAckLocked to avoid re-entrant deadlock!
+		c.logger.Debug("dropping turn event", "reason", "ignored_kind", "kind", ev.Kind, "worker", workerID, "issue", issueKey, "turn_id", ev.TurnID, "session", ev.LinearSessionID, "seq", ev.Seq)
 		c.sendAckLocked(workerID, ev.TurnID, ev.Seq)
 		return
 	}
@@ -886,6 +929,8 @@ func (c *Coordinator) handleTurnDoneLocked(workerID string, done protocol.TurnDo
 		is = c.issues[issueKey]
 	}
 
+	c.logger.Info("turn completed", "worker", workerID, "issue", issueKey, "turn_id", done.TurnID, "session", done.LinearSessionID, "status", done.Status)
+
 	if is != nil {
 		if ss, ok := is.sessions[done.LinearSessionID]; ok && done.HarnessSessionID != "" {
 			ss.harnessSessionID = done.HarnessSessionID
@@ -903,6 +948,9 @@ func (c *Coordinator) handleTurnDoneLocked(workerID string, done protocol.TurnDo
 	}
 	sort.Slice(unanswered, func(i, j int) bool { return unanswered[i].order < unanswered[j].order })
 	if done.Status != protocol.StatusInterrupted && is != nil && !is.cleanupPending {
+		if len(unanswered) > 0 {
+			c.logger.Debug("converting unanswered steers to follow-up turns", "worker", workerID, "issue", issueKey, "turn_id", done.TurnID, "session", done.LinearSessionID, "count", len(unanswered))
+		}
 		for _, ps := range unanswered {
 			c.enqueueFollowUpLocked(is, ps.linearSessionID, ps.message)
 		}
@@ -983,6 +1031,7 @@ func (c *Coordinator) handleSteerResult(sr protocol.SteerResultFrame) {
 	if !ok {
 		return
 	}
+	c.logger.Debug("received steer result", "issue", ps.issueKey, "turn_id", ps.turnID, "session", ps.linearSessionID, "steer_id", sr.SteerID, "accepted", sr.Accepted)
 	delete(c.pendingSteers, sr.SteerID)
 	if !sr.Accepted {
 		if is := c.issues[ps.issueKey]; is != nil && !is.cleanupPending {
@@ -1031,15 +1080,18 @@ func (c *Coordinator) handleLinearWebhook(w http.ResponseWriter, r *http.Request
 	}
 	sig := strings.ToLower(strings.TrimSpace(r.Header.Get("Linear-Signature")))
 	if !linear.VerifySignature(c.linearSecret, body, sig) {
+		c.logger.Warn("rejected linear webhook with invalid signature")
 		http.Error(w, "invalid signature", http.StatusUnauthorized)
 		return
 	}
 	payload, err := linear.ParseWebhook(body)
 	if err != nil {
+		c.logger.Warn("rejected linear webhook with invalid JSON", "err", err)
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
 	if !linear.ValidateTimestamp(payload.WebhookTimestamp, time.Now()) {
+		c.logger.Warn("rejected linear webhook with stale timestamp", "timestamp", payload.WebhookTimestamp)
 		http.Error(w, "stale webhook timestamp", http.StatusBadRequest)
 		return
 	}
@@ -1050,6 +1102,7 @@ func (c *Coordinator) handleLinearWebhook(w http.ResponseWriter, r *http.Request
 	delivery := r.Header.Get("Linear-Delivery")
 	delivSeen := delivery != "" && c.deduper.SeenBefore("deliv:"+delivery)
 	if sigSeen || delivSeen {
+		c.logger.Debug("ignoring duplicate linear webhook delivery", "type", payload.Type, "action", payload.Action, "delivery", delivery)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -1090,6 +1143,7 @@ func (c *Coordinator) processLinearWebhook(p *linear.WebhookPayload) {
 
 func (c *Coordinator) handleSessionCreated(p *linear.WebhookPayload) {
 	if p.AgentSession == nil || p.AgentSession.ID == "" || p.AgentSession.Issue == nil {
+		c.logger.Warn("ignoring malformed AgentSessionEvent.created webhook")
 		return
 	}
 	sessionID := p.AgentSession.ID
@@ -1141,6 +1195,7 @@ func (c *Coordinator) handleSessionCreated(p *linear.WebhookPayload) {
 	if !matched {
 		ss.awaitingRepo = true
 		c.mu.Unlock()
+		c.logger.Info("linear session awaiting repo selection", "issue", issue.Identifier, "session", sessionID, "mention", isMention)
 		c.postRepoElicitation(sessionID)
 		return
 	}
@@ -1231,6 +1286,7 @@ func (c *Coordinator) handleSessionPrompted(p *linear.WebhookPayload) {
 			})
 			delay := c.startupGrace - time.Since(c.startedAt)
 			c.mu.Unlock()
+			c.logger.Debug("holding unknown linear session during startup grace", "session", sessionID)
 			time.AfterFunc(delay, func() { c.expireUnknownSession(sessionID, p) })
 			return
 		}
@@ -1243,6 +1299,7 @@ func (c *Coordinator) handleSessionPrompted(p *linear.WebhookPayload) {
 			}
 		}
 		c.mu.Unlock()
+		c.logger.Warn("rejected prompt for unknown linear session", "session", sessionID)
 		c.postError(sessionID, "Session is not attached to any connected Worker.")
 		return
 	}
@@ -1251,6 +1308,11 @@ func (c *Coordinator) handleSessionPrompted(p *linear.WebhookPayload) {
 	ss := is.sessions[sessionID]
 
 	if isStop {
+		stopTurnID := ""
+		if is.activeSessionID == sessionID {
+			stopTurnID = is.activeTurnID
+		}
+		c.logger.Info("stop requested for session", "issue", issueKey, "session", sessionID, "turn_id", stopTurnID)
 		c.stopSessionLocked(is, sessionID)
 		c.mu.Unlock()
 		return
@@ -1367,6 +1429,7 @@ func (c *Coordinator) expireUnknownSession(sessionID string, lastPayload *linear
 			return
 		}
 	}
+	c.logger.Warn("unknown linear session expired waiting for worker reconnect", "session", sessionID)
 	c.postError(sessionID, "Timed out waiting for owning Worker to reconnect.")
 }
 
@@ -1379,8 +1442,12 @@ func (c *Coordinator) handleIssueUpdate(p *linear.WebhookPayload) {
 	var viewerID string
 	if c.linear != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		viewerID, _ = c.linear.ViewerID(ctx)
+		var verr error
+		viewerID, verr = c.linear.ViewerID(ctx)
 		cancel()
+		if verr != nil {
+			c.logger.Warn("failed to fetch linear viewer ID on Issue.update", "issue", whIssue.Identifier, "err", verr)
+		}
 	}
 	isAppActor := viewerID != "" && p.ActorID() == viewerID
 
@@ -1475,6 +1542,8 @@ func (c *Coordinator) maybeWakeParentOnChildTerminal(child *linear.WebhookIssue,
 		}
 		if fetched, err := c.linear.FetchIssue(ctx, lookup); err == nil {
 			full = fetched
+		} else {
+			c.logger.Warn("failed to fetch child issue for parent wake", "issue", child.Identifier, "err", err)
 		}
 		cancel()
 	}
@@ -1726,6 +1795,7 @@ func (c *Coordinator) forceStopForCleanup(issueKey string, gen uint64) {
 		c.mu.Unlock()
 		return
 	}
+	c.logger.Warn("cleanup grace timer expired; forcing turn stop", "issue", issueKey, "turn_id", is.activeTurnID, "session", is.activeSessionID, "worker", is.ownerWorkerID)
 	c.sendOrQueueStopLocked(is.ownerWorkerID, is.activeSessionID, is.activeTurnID)
 	c.mu.Unlock()
 }
@@ -1751,9 +1821,12 @@ func (c *Coordinator) flushAndCleanup(issueKey, sessionID string, gen uint64) {
 			RepoGitHub:  repo.GitHub,
 			TeardownCmd: repo.TeardownCmd,
 		}
+		queuedOffline := false
 		if wk, ok := c.workers[is.ownerWorkerID]; !ok || !wk.enqueueLocked(frame) {
 			c.pendingCleanups[is.ownerWorkerID] = append(c.pendingCleanups[is.ownerWorkerID], frame)
+			queuedOffline = true
 		}
+		c.logger.Info("sending issue cleanup to worker", "issue", issueKey, "worker", is.ownerWorkerID, "queued_offline", queuedOffline)
 	}
 	// If a newer Session arrived after cleanup was initiated (is.gen != gen), clear
 	// cleanupPending and schedule it instead of wiping out the newer Session!
@@ -1786,12 +1859,14 @@ func (c *Coordinator) scheduleLocked() {
 
 		wk, errMsg, waitReason := c.selectWorkerLocked(is, qt)
 		if errMsg != "" {
+			c.logger.Warn("turn scheduling failed", "issue", qt.issueKey, "session", qt.linearSessionID, "harness", qt.harness, "err", errMsg)
 			c.postError(qt.linearSessionID, errMsg)
 			continue
 		}
 		if wk == nil {
 			if waitReason != "" && qt.lastWaitReason != waitReason {
 				qt.lastWaitReason = waitReason
+				c.logger.Debug("turn waiting for worker", "issue", qt.issueKey, "session", qt.linearSessionID, "harness", qt.harness, "reason", waitReason)
 				c.postEphemeralThought(qt.linearSessionID, waitReason)
 			}
 			remaining = append(remaining, qt)
@@ -1881,7 +1956,9 @@ func (c *Coordinator) dispatchStartTurn(workerID string, frame protocol.StartTur
 			if dfOwner != "" && !strings.EqualFold(dfOwner, owner) {
 				dfTok, dfErr := c.githubAuth.InstallationToken(ctx, dfOwner)
 				if dfErr != nil {
-					c.logger.Warn("failed to obtain GitHub App token for dotfiles owner; cloning without auth", "dotfiles_repo", frame.RepoSpec.Dotfiles.Repo, "err", dfErr)
+					c.logger.Warn("failed to obtain GitHub App token for dotfiles owner; cloning without auth",
+						"issue", frame.IssueKey, "turn_id", frame.TurnID, "session", frame.LinearSessionID, "worker", workerID,
+						"dotfiles_repo", frame.RepoSpec.Dotfiles.Repo, "err", dfErr)
 				} else {
 					frame.DotfilesToken = dfTok
 				}
@@ -1934,7 +2011,8 @@ func (c *Coordinator) dispatchStartTurn(workerID string, frame protocol.StartTur
 			assigneeID = issueAssigneeID(fetched)
 			fetchedAssignee = true
 		} else {
-			c.logger.Warn("failed to hydrate issue assignee on resumed turn", "issue", frame.IssueKey, "err", err)
+			c.logger.Warn("failed to hydrate issue assignee on resumed turn",
+				"issue", frame.IssueKey, "turn_id", frame.TurnID, "session", frame.LinearSessionID, "worker", workerID, "err", err)
 		}
 	}
 
@@ -1983,12 +2061,30 @@ func (c *Coordinator) dispatchStartTurn(workerID string, frame protocol.StartTur
 	if wk, ok := c.workers[workerID]; ok {
 		// Ensure activeTurns tracks this Turn even if the Worker reconnected during token fetch.
 		wk.activeTurns[frame.TurnID] = frame.IssueKey
-		wk.enqueueLocked(frame)
+		if wk.enqueueLocked(frame) {
+			c.logger.Info("dispatching turn to worker",
+				"worker", workerID,
+				"issue", frame.IssueKey,
+				"turn_id", frame.TurnID,
+				"session", frame.LinearSessionID,
+				"harness", frame.Harness,
+				"model", frame.Model,
+				"is_initial", frame.IsInitial,
+				"resumed", frame.ResumeSessionID != "",
+			)
+		} else {
+			c.logger.Warn("worker unavailable after token fetch; turn will resend on reconnect",
+				"worker", workerID, "issue", frame.IssueKey, "turn_id", frame.TurnID, "session", frame.LinearSessionID)
+		}
+	} else {
+		c.logger.Warn("worker unavailable after token fetch; turn will resend on reconnect",
+			"worker", workerID, "issue", frame.IssueKey, "turn_id", frame.TurnID, "session", frame.LinearSessionID)
 	}
 	c.mu.Unlock()
 }
 
 func (c *Coordinator) failDispatch(workerID string, frame protocol.StartTurnFrame, errMsg string) {
+	c.logger.Warn("turn dispatch failed", "worker", workerID, "issue", frame.IssueKey, "turn_id", frame.TurnID, "session", frame.LinearSessionID, "err", errMsg)
 	c.mu.Lock()
 	delete(c.dispatchingTurns, frame.TurnID)
 	delete(c.stopRequested, frame.TurnID)

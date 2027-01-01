@@ -484,3 +484,32 @@ func TestGitManagerPrekRealBinary(t *testing.T) {
 	runCmd(t, wtOld, "git", "add", "note.txt")
 	runCmd(t, wtOld, "git", "commit", "-m", "commit without prek config")
 }
+
+func TestRunHook_RedactsGitHubToken(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "")
+	t.Setenv("GIT_CONFIG_KEY_0", "")
+	t.Setenv("GIT_CONFIG_VALUE_0", "")
+
+	const secretTok = "ghs_secret_test_token_12345"
+	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + secretTok))
+	hookEnv := map[string]string{
+		"GITHUB_TOKEN": secretTok,
+	}
+	appendGitHubAuthConfig(hookEnv, secretTok)
+
+	gm := NewGitManager(t.TempDir())
+	err := gm.runHook(context.Background(), t.TempDir(), `echo "tok=$GITHUB_TOKEN hdr=$GIT_CONFIG_VALUE_0"; exit 1`, 0, hookEnv)
+	if err == nil {
+		t.Fatal("expected hook failure")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, secretTok) {
+		t.Fatalf("hook error leaked raw GITHUB_TOKEN: %q", msg)
+	}
+	if strings.Contains(msg, basic) {
+		t.Fatalf("hook error leaked base64 GitHub auth header: %q", msg)
+	}
+	if !strings.Contains(msg, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] placeholder in hook error, got %q", msg)
+	}
+}

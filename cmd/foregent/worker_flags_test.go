@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/jimpo/foregent/internal/worker"
 )
 
 func TestParseWorkerFlags(t *testing.T) {
@@ -142,6 +146,161 @@ func TestParseWorkerFlags(t *testing.T) {
 					t.Fatalf("err = %v, want substring %q", err, tc.want)
 				}
 			})
+		}
+	})
+}
+
+type capturedLogRecord struct {
+	Level   slog.Level
+	Message string
+	Attrs   map[string]any
+}
+
+type captureHandler struct {
+	minLevel slog.Level
+	mu       *sync.Mutex
+	records  *[]capturedLogRecord
+	attrs    []slog.Attr
+}
+
+func newCaptureHandler(minLevel slog.Level) *captureHandler {
+	return &captureHandler{
+		minLevel: minLevel,
+		mu:       &sync.Mutex{},
+		records:  &[]capturedLogRecord{},
+	}
+}
+
+func (h *captureHandler) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= h.minLevel
+}
+
+func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
+	attrs := make(map[string]any)
+	for _, a := range h.attrs {
+		attrs[a.Key] = a.Value.Any()
+	}
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	*h.records = append(*h.records, capturedLogRecord{
+		Level:   r.Level,
+		Message: r.Message,
+		Attrs:   attrs,
+	})
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *captureHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	next := make([]slog.Attr, 0, len(h.attrs)+len(attrs))
+	next = append(next, h.attrs...)
+	next = append(next, attrs...)
+	return &captureHandler{
+		minLevel: h.minLevel,
+		mu:       h.mu,
+		records:  h.records,
+		attrs:    next,
+	}
+}
+
+func (h *captureHandler) WithGroup(_ string) slog.Handler {
+	return h
+}
+
+func (h *captureHandler) Records() []capturedLogRecord {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]capturedLogRecord, len(*h.records))
+	copy(out, *h.records)
+	return out
+}
+
+func TestEffectiveLogLevel(t *testing.T) {
+	if got := effectiveLogLevel(nil); got != "info" {
+		t.Fatalf("effectiveLogLevel(nil) = %q, want %q", got, "info")
+	}
+	cases := []struct {
+		level slog.Level
+		want  string
+	}{
+		{slog.LevelDebug, "debug"},
+		{slog.LevelInfo, "info"},
+		{slog.LevelWarn, "warn"},
+		{slog.LevelError, "error"},
+	}
+	for _, tc := range cases {
+		logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: tc.level}))
+		if got := effectiveLogLevel(logger); got != tc.want {
+			t.Fatalf("effectiveLogLevel(%v) = %q, want %q", tc.level, got, tc.want)
+		}
+	}
+}
+
+func TestLogWorkerStartup(t *testing.T) {
+	t.Run("default summary config", func(t *testing.T) {
+		h := newCaptureHandler(slog.LevelInfo)
+		logger := slog.New(h)
+
+		logWorkerStartup(logger, worker.Options{
+			CoordinatorURL:    "wss://coord.example.com/ws/worker",
+			MaxConcurrentRuns: 4,
+		})
+
+		recs := h.Records()
+		if len(recs) != 1 {
+			t.Fatalf("len(records) = %d, want 1", len(recs))
+		}
+		r := recs[0]
+		if r.Level != slog.LevelInfo || r.Message != "foregent worker starting" {
+			t.Fatalf("unexpected log record: %+v", r)
+		}
+		if r.Attrs["log_level"] != "info" {
+			t.Fatalf("log_level = %v, want info", r.Attrs["log_level"])
+		}
+		if r.Attrs["summary_cli"] != worker.DefaultSummaryCLI {
+			t.Fatalf("summary_cli = %v, want %q", r.Attrs["summary_cli"], worker.DefaultSummaryCLI)
+		}
+		if r.Attrs["summary_model"] != worker.DefaultSummaryModel {
+			t.Fatalf("summary_model = %v, want %q", r.Attrs["summary_model"], worker.DefaultSummaryModel)
+		}
+		if r.Attrs["summary_interval"] != worker.DefaultSummaryInterval {
+			t.Fatalf("summary_interval = %v, want %v", r.Attrs["summary_interval"], worker.DefaultSummaryInterval)
+		}
+	})
+
+	t.Run("summary_cli none clears effective summary_model", func(t *testing.T) {
+		h := newCaptureHandler(slog.LevelDebug)
+		logger := slog.New(h)
+
+		logWorkerStartup(logger, worker.Options{
+			CoordinatorURL:    "wss://coord.example.com/ws/worker",
+			MaxConcurrentRuns: 2,
+			Summary: worker.SummaryConfig{
+				Interval: 45 * time.Second,
+				CLI:      "none",
+				Model:    "sonnet",
+			},
+		})
+
+		recs := h.Records()
+		if len(recs) != 1 {
+			t.Fatalf("len(records) = %d, want 1", len(recs))
+		}
+		r := recs[0]
+		if r.Attrs["log_level"] != "debug" {
+			t.Fatalf("log_level = %v, want debug", r.Attrs["log_level"])
+		}
+		if r.Attrs["summary_cli"] != "none" {
+			t.Fatalf("summary_cli = %v, want none", r.Attrs["summary_cli"])
+		}
+		if r.Attrs["summary_model"] != "" {
+			t.Fatalf("summary_model = %q, want empty when CLI=none", r.Attrs["summary_model"])
+		}
+		if r.Attrs["summary_interval"] != 45*time.Second {
+			t.Fatalf("summary_interval = %v, want 45s", r.Attrs["summary_interval"])
 		}
 	})
 }

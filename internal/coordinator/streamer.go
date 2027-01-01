@@ -86,6 +86,11 @@ func (s *SessionStreamer) EnqueueIfNotAwaitingInput(in linear.ActivityInput, onD
 	s.enqueue(in, true, onDone)
 }
 
+func activityType(in linear.ActivityInput) string {
+	t, _ := in.Content["type"].(string)
+	return t
+}
+
 func (s *SessionStreamer) enqueue(in linear.ActivityInput, skipIfAwaitingInput bool, onDone func()) {
 	ephemeral := in.Ephemeral != nil && *in.Ephemeral
 	q := s.queueFor(in.AgentSessionID)
@@ -98,15 +103,18 @@ func (s *SessionStreamer) enqueue(in linear.ActivityInput, skipIfAwaitingInput b
 				q.dropped = append(q.dropped, last.onDone)
 			}
 			q.items[len(q.items)-1] = activityItem{input: in, ephemeral: true, skipIfAwaitingInput: skipIfAwaitingInput, onDone: onDone}
+			s.logger.Debug("coalesced queued ephemeral activity", "session", in.AgentSessionID, "queue_len", len(q.items))
 		} else {
 			q.items = append(q.items, activityItem{input: in, ephemeral: true, skipIfAwaitingInput: skipIfAwaitingInput, onDone: onDone})
 		}
 	} else {
 		// Drop any queued ephemeral items so stale liveness updates never delay
 		// or race ahead of a durable activity (response, error, elicitation).
+		droppedCount := 0
 		kept := q.items[:0]
 		for _, it := range q.items {
 			if it.ephemeral && it.flushCh == nil {
+				droppedCount++
 				if it.onDone != nil {
 					q.dropped = append(q.dropped, it.onDone)
 				}
@@ -116,6 +124,10 @@ func (s *SessionStreamer) enqueue(in linear.ActivityInput, skipIfAwaitingInput b
 		}
 		q.items = kept
 		q.items = append(q.items, activityItem{input: in, ephemeral: ephemeral, skipIfAwaitingInput: skipIfAwaitingInput, onDone: onDone})
+		if droppedCount > 0 {
+			s.logger.Debug("dropped queued ephemeral activities for durable activity",
+				"session", in.AgentSessionID, "activity_type", activityType(in), "dropped", droppedCount)
+		}
 	}
 	if !q.running {
 		q.running = true
@@ -199,12 +211,16 @@ func (s *SessionStreamer) drain(sessionID string, q *sessionQueue) {
 					status, err := s.statusWithRetry(sessionID, checker, statusAttempts)
 					if err != nil {
 						if item.ephemeral {
-							s.logger.Warn("agentSessionStatus check failed; skipping ephemeral activity", "session", sessionID, "err", err)
+							s.logger.Warn("agentSessionStatus check failed; skipping ephemeral activity",
+								"session", sessionID, "activity_type", activityType(item.input), "ephemeral", item.ephemeral, "err", err)
 							skip = true
 						} else {
-							s.logger.Warn("agentSessionStatus check failed; posting response anyway", "session", sessionID, "err", err)
+							s.logger.Warn("agentSessionStatus check failed; posting response anyway",
+								"session", sessionID, "activity_type", activityType(item.input), "ephemeral", item.ephemeral, "err", err)
 						}
 					} else if status == "awaitingInput" {
+						s.logger.Debug("skipping activity because session is awaitingInput",
+							"session", sessionID, "activity_type", activityType(item.input), "ephemeral", item.ephemeral)
 						skip = true
 					}
 				}
@@ -239,6 +255,8 @@ func (s *SessionStreamer) statusWithRetry(sessionID string, checker sessionStatu
 		if !linear.IsRetryable(err) || attempt == maxAttempts {
 			return "", lastErr
 		}
+		s.logger.Debug("retrying agentSessionStatus after transient error",
+			"session", sessionID, "attempt", attempt, "max_attempts", maxAttempts, "backoff", delay, "err", err)
 		time.Sleep(delay)
 		delay = min(delay*2, 10*time.Second)
 	}
@@ -253,17 +271,24 @@ func (s *SessionStreamer) postWithRetry(sessionID string, input linear.ActivityI
 	if maxAttempts <= 0 {
 		maxAttempts = 1
 	}
+	ephemeral := input.Ephemeral != nil && *input.Ephemeral
+	actType := activityType(input)
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_, err := s.poster.CreateAgentActivity(ctx, input)
+		activityID, err := s.poster.CreateAgentActivity(ctx, input)
 		cancel()
 		if err == nil {
+			s.logger.Debug("posted agent activity",
+				"session", sessionID, "activity_id", activityID, "activity_type", actType, "ephemeral", ephemeral, "attempt", attempt)
 			return
 		}
 		if !linear.IsRetryable(err) || attempt == maxAttempts {
-			s.logger.Warn("createAgentActivity failed", "session", sessionID, "attempt", attempt, "err", err)
+			s.logger.Warn("createAgentActivity failed",
+				"session", sessionID, "activity_type", actType, "ephemeral", ephemeral, "attempt", attempt, "err", err)
 			return
 		}
+		s.logger.Debug("retrying createAgentActivity after transient error",
+			"session", sessionID, "activity_type", actType, "attempt", attempt, "max_attempts", maxAttempts, "backoff", delay, "err", err)
 		time.Sleep(delay)
 		delay = min(delay*2, 10*time.Second)
 	}

@@ -151,6 +151,7 @@ func (g *GitManager) EnsureWorktree(
 	// upstream outage never breaks follow-up Turns).
 	if setupPreviouslyOK {
 		if info, statErr := os.Stat(wtDir); statErr == nil && info.IsDir() {
+			g.log().Debug("reusing existing worktree", "repo", spec.GitHub, "issue", issueKey, "dir", wtDir)
 			return wtDir, false, nil
 		}
 	}
@@ -238,6 +239,11 @@ func (g *GitManager) EnsureWorktree(
 			appendGitHubAuthConfig(hookEnv, ghToken)
 		}
 		if err := g.runHook(ctx, wtDir, spec.SetupCmd, g.SetupTimeout, hookEnv); err != nil {
+			if ctx.Err() != nil {
+				g.log().Debug("setup_cmd canceled; removing fresh worktree", "repo", spec.GitHub, "issue", issueKey, "err", ctx.Err())
+			} else {
+				g.log().Warn("setup_cmd failed; removing fresh worktree", "repo", spec.GitHub, "issue", issueKey, "err", err)
+			}
 			if relock, lockErr := g.acquireRepoLock(context.Background(), spec.GitHub); lockErr == nil {
 				removeFreshLocked()
 				relock()
@@ -256,7 +262,9 @@ func (g *GitManager) CleanupWorktree(ctx context.Context, repoGitHub, issueKey, 
 	wtDir := g.WorktreeDir(repoGitHub, issueKey)
 
 	if _, err := os.Stat(wtDir); err == nil && strings.TrimSpace(teardownCmd) != "" {
-		_ = g.runHook(ctx, wtDir, teardownCmd, g.TeardownTimeout, nil)
+		if err := g.runHook(ctx, wtDir, teardownCmd, g.TeardownTimeout, nil); err != nil {
+			g.log().Warn("teardown_cmd failed; continuing cleanup", "repo", repoGitHub, "issue", issueKey, "err", err)
+		}
 	}
 
 	unlock, err := g.acquireRepoLock(ctx, repoGitHub)
@@ -274,11 +282,16 @@ func (g *GitManager) CleanupWorktree(ctx context.Context, repoGitHub, issueKey, 
 
 	if _, err := os.Stat(mainDir); err == nil {
 		if _, err := g.runGit(ctx, mainDir, "", "worktree", "remove", "--force", wtDir); err != nil {
-			_ = os.RemoveAll(wtDir)
+			g.log().Warn("git worktree remove failed; falling back to RemoveAll", "repo", repoGitHub, "issue", issueKey, "err", err)
+			if rmErr := os.RemoveAll(wtDir); rmErr != nil {
+				g.log().Warn("worktree RemoveAll fallback failed", "repo", repoGitHub, "issue", issueKey, "err", rmErr)
+			}
 		}
 		_, _ = g.runGit(ctx, mainDir, "", "worktree", "prune")
 	} else {
-		_ = os.RemoveAll(wtDir)
+		if rmErr := os.RemoveAll(wtDir); rmErr != nil {
+			g.log().Warn("worktree RemoveAll failed", "repo", repoGitHub, "issue", issueKey, "err", rmErr)
+		}
 	}
 	return nil
 }
@@ -390,6 +403,7 @@ func (g *GitManager) ensurePrekHooksLocked(ctx context.Context, mainDir string) 
 	}
 	prekPath, err := exec.LookPath(prekBin)
 	if err != nil {
+		g.log().Debug("prek binary not found on PATH; skipping hook install", "dir", mainDir, "bin", prekBin)
 		return nil
 	}
 
@@ -552,7 +566,13 @@ func (g *GitManager) runHook(ctx context.Context, dir, script string, timeout ti
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%w: %s", err, harness.Truncate(out.String(), 400))
+		outStr := out.String()
+		if tok := envOverrides["GITHUB_TOKEN"]; tok != "" {
+			basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
+			outStr = strings.ReplaceAll(outStr, tok, "[REDACTED]")
+			outStr = strings.ReplaceAll(outStr, basic, "[REDACTED]")
+		}
+		return fmt.Errorf("%w: %s", err, harness.Truncate(outStr, 400))
 	}
 	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -26,12 +27,20 @@ type TokenProvider struct {
 	clientID      string
 	clientSecret  string
 	httpClient    *http.Client
+	Logger        *slog.Logger
 	now           func() time.Time
 	refreshMargin time.Duration
 
 	mu        sync.Mutex
 	token     string
 	expiresAt time.Time
+}
+
+func (p *TokenProvider) log() *slog.Logger {
+	if p != nil && p.Logger != nil {
+		return p.Logger
+	}
+	return slog.New(slog.DiscardHandler)
 }
 
 // NewTokenProvider constructs a TokenProvider against apiURL (defaulting to DefaultAPIURL).
@@ -124,5 +133,6 @@ func (p *TokenProvider) refreshLocked(ctx context.Context) (string, error) {
 	if ttl <= 2*p.refreshMargin {
 		p.refreshMargin = ttl / 4
 	}
+	p.log().Debug("refreshed linear oauth token", "expires_in", ttl.Round(time.Second))
 	return p.token, nil
 }

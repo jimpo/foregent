@@ -1,6 +1,9 @@
 package harness
 
-import "context"
+import (
+	"context"
+	"log/slog"
+)
 
 // Event kind constants produced by Harness adapters (Worker performs 1-behind
 // buffering on EventText to emit protocol EventThought / TurnDone.FinalText).
@@ -29,6 +32,7 @@ type RunRequest struct {
 	ResumeSessionID string
 	Env             map[string]string
 	RawLogPath      string
+	Logger          *slog.Logger
 }
 
 // RunResult is returned when a Harness Turn exits.
