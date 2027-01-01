@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os/exec"
 	"strings"
 	"sync"
@@ -46,6 +47,7 @@ func (c *Claude) Start(ctx context.Context, req RunRequest, emit func(Normalized
 	}
 
 	h := &claudeHandle{
+		logger:     reqLogger(req.Logger),
 		emit:       emit,
 		toolNames:  make(map[string]string),
 		toolParams: make(map[string]string),
@@ -69,8 +71,9 @@ func (c *Claude) Start(ctx context.Context, req RunRequest, emit func(Normalized
 }
 
 type claudeHandle struct {
-	proc *stdioProc
-	emit func(NormalizedEvent)
+	logger *slog.Logger
+	proc   *stdioProc
+	emit   func(NormalizedEvent)
 
 	mu              sync.Mutex
 	stopped         bool
@@ -193,6 +196,7 @@ type claudeEvent struct {
 func (h *claudeHandle) handleLine(line []byte) {
 	var ev claudeEvent
 	if err := json.Unmarshal(line, &ev); err != nil {
+		h.logger.Debug("ignoring non-JSON harness stdout line", "line_len", len(line), "err", err)
 		return
 	}
 	if ev.SessionID != "" {

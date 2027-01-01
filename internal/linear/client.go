@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
@@ -49,9 +50,17 @@ type Client struct {
 	apiURL     string
 	tokens     *TokenProvider
 	httpClient *http.Client
+	Logger     *slog.Logger
 
 	viewerMu sync.Mutex
 	viewerID string
+}
+
+func (c *Client) log() *slog.Logger {
+	if c != nil && c.Logger != nil {
+		return c.Logger
+	}
+	return slog.New(slog.DiscardHandler)
 }
 
 // NewClient creates a Linear GraphQL client.
@@ -192,6 +201,7 @@ func (c *Client) GraphQL(ctx context.Context, query string, variables map[string
 		return err
 	}
 	if status == http.StatusUnauthorized {
+		c.log().Debug("linear graphql returned 401; refreshing OAuth token")
 		tok, err = c.tokens.RefreshAfter401(ctx, tok)
 		if err != nil {
 			return fmt.Errorf("refresh after 401: %w", err)
@@ -569,6 +579,8 @@ query AgentSessionStatus($id: String!) {
 				continue
 			}
 			if node.Content.Typename == "AgentActivityElicitationContent" {
+				c.log().Debug("inferred awaitingInput from latest durable elicitation activity",
+					"session", sessionID, "reported_status", resp.AgentSession.Status)
 				return "awaitingInput", nil
 			}
 			break

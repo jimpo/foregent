@@ -80,16 +80,20 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read body failed", http.StatusBadRequest)
 		return
 	}
+	eventType := r.Header.Get("X-GitHub-Event")
 	if len(body) > maxGitHubWebhookBytes {
+		h.logger.Warn("rejected github webhook: payload too large", "event", eventType)
 		http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	sig := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Hub-Signature-256")))
 	if !VerifySignature(h.secret, body, sig) {
+		h.logger.Warn("rejected github webhook: invalid signature", "event", eventType)
 		http.Error(w, "invalid signature", http.StatusUnauthorized)
 		return
 	}
 	if !json.Valid(body) {
+		h.logger.Warn("rejected github webhook: invalid json", "event", eventType)
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
@@ -99,11 +103,10 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	delivery := r.Header.Get("X-GitHub-Delivery")
 	delivSeen := delivery != "" && h.deduper.SeenBefore("ghdeliv:"+delivery)
 	if sigSeen || delivSeen {
+		h.logger.Debug("ignoring duplicate github webhook delivery", "event", eventType, "delivery", delivery)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-
-	eventType := r.Header.Get("X-GitHub-Event")
 	if h.sink != nil {
 		h.sink.RecordGitHubWebhook()
 	}
@@ -203,6 +206,7 @@ func (h *WebhookHandler) process(eventType string, body []byte) {
 	}
 	var p ghPayload
 	if err := json.Unmarshal(body, &p); err != nil {
+		h.logger.Warn("failed to decode github webhook payload", "event", eventType, "err", err)
 		return
 	}
 	if p.Repository == nil || p.Repository.FullName == "" {
@@ -210,6 +214,7 @@ func (h *WebhookHandler) process(eventType string, body []byte) {
 	}
 	repo, ok := h.cfg.RepoByGitHub(p.Repository.FullName)
 	if !ok {
+		h.logger.Debug("ignoring github webhook for unconfigured repo", "event", eventType, "repo", p.Repository.FullName)
 		return
 	}
 
@@ -223,6 +228,7 @@ func (h *WebhookHandler) process(eventType string, body []byte) {
 	// Always drop events authored by our own GitHub bot, EXCEPT workflow_run
 	// (GitHub attributes CI runs triggered by the bot's push to the bot).
 	if eventType != "workflow_run" && h.isSelfBot(senderLogin) {
+		h.logger.Debug("ignoring github webhook authored by self bot", "event", eventType, "repo", repo.GitHub, "actor", senderLogin)
 		return
 	}
 
@@ -293,6 +299,11 @@ func (h *WebhookHandler) resolveKey(repo config.RepoConfig, branch string) strin
 	return h.sink.ResolveIssueForRepo(repo.GitHub, branch, ExtractIssueKey(branch))
 }
 
+func (h *WebhookHandler) enqueueWake(key string, ev coordinator.WakeEvent) {
+	accepted := h.sink.EnqueueDebouncedWake(key, ev)
+	h.logger.Debug("enqueued github wake", "repo", ev.RepoGitHub, "issue", key, "event", ev.Event, "actor", ev.Actor, "accepted", accepted)
+}
+
 func (h *WebhookHandler) handlePRReview(repo config.RepoConfig, p *ghPayload, senderLogin, senderType string) {
 	if p.PullRequest == nil || p.Review == nil || !isSameRepoHead(repo, p.PullRequest.Head.Repo) {
 		return
@@ -337,7 +348,7 @@ func (h *WebhookHandler) handlePRReview(repo config.RepoConfig, p *ghPayload, se
 	if link == "" {
 		link = p.PullRequest.HTMLURL
 	}
-	h.sink.EnqueueDebouncedWake(key, coordinator.WakeEvent{
+	h.enqueueWake(key, coordinator.WakeEvent{
 		RepoGitHub: repo.GitHub,
 		Source:     "GitHub PR review",
 		Event:      "pull_request_review " + p.Action,
@@ -375,7 +386,7 @@ func (h *WebhookHandler) handlePRReviewComment(repo config.RepoConfig, p *ghPayl
 	if link == "" {
 		link = p.PullRequest.HTMLURL
 	}
-	h.sink.EnqueueDebouncedWake(key, coordinator.WakeEvent{
+	h.enqueueWake(key, coordinator.WakeEvent{
 		RepoGitHub: repo.GitHub,
 		Source:     "GitHub inline review comment",
 		Event:      "pull_request_review_comment " + p.Action,
@@ -413,7 +424,7 @@ func (h *WebhookHandler) handlePRReviewThread(repo config.RepoConfig, p *ghPaylo
 			header = fmt.Sprintf("Review thread %s at %s.", p.Action, loc)
 		}
 	}
-	h.sink.EnqueueDebouncedWake(key, coordinator.WakeEvent{
+	h.enqueueWake(key, coordinator.WakeEvent{
 		RepoGitHub: repo.GitHub,
 		Source:     "GitHub review thread",
 		Event:      "pull_request_review_thread " + p.Action,
@@ -435,6 +446,7 @@ func (h *WebhookHandler) handleIssueComment(repo config.RepoConfig, p *ghPayload
 		return
 	}
 	if h.client == nil {
+		h.logger.Warn("github client unavailable for issue_comment lookup", "repo", repo.GitHub, "pr", p.Issue.Number)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -462,7 +474,7 @@ func (h *WebhookHandler) handleIssueComment(repo config.RepoConfig, p *ghPayload
 	if link == "" {
 		link = p.Issue.HTMLURL
 	}
-	h.sink.EnqueueDebouncedWake(key, coordinator.WakeEvent{
+	h.enqueueWake(key, coordinator.WakeEvent{
 		RepoGitHub: repo.GitHub,
 		Source:     "GitHub PR comment",
 		Event:      "issue_comment " + p.Action,
@@ -521,7 +533,7 @@ func (h *WebhookHandler) handlePullRequest(repo config.RepoConfig, p *ghPayload,
 		return
 	}
 
-	h.sink.EnqueueDebouncedWake(key, coordinator.WakeEvent{
+	h.enqueueWake(key, coordinator.WakeEvent{
 		RepoGitHub: repo.GitHub,
 		Source:     "GitHub pull_request",
 		Event:      "pull_request " + p.Action,
@@ -570,6 +582,7 @@ func (h *WebhookHandler) handleWorkflowRun(repo config.RepoConfig, p *ghPayload)
 			prNum = pr.Number
 			// Drop stale CI failure if the webhook's attached PR already moved to a newer SHA.
 			if pr.Head.SHA != "" && wr.HeadSHA != "" && pr.Head.SHA != wr.HeadSHA {
+				h.logger.Debug("dropping stale workflow_run webhook", "repo", repo.GitHub, "issue", key, "pr", prNum, "workflow_sha", wr.HeadSHA, "pr_sha", pr.Head.SHA)
 				return
 			}
 			break
@@ -585,7 +598,10 @@ func (h *WebhookHandler) handleWorkflowRun(repo config.RepoConfig, p *ghPayload)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		prInfo, err := h.client.GetPullRequest(ctx, repo.GitHub, prNum)
 		cancel()
-		if err == nil && prInfo.HeadSHA != "" && prInfo.HeadSHA != wr.HeadSHA {
+		if err != nil {
+			h.logger.Warn("github PR lookup for stale workflow_run check failed; proceeding with wake", "repo", repo.GitHub, "issue", key, "pr", prNum, "err", err)
+		} else if prInfo.HeadSHA != "" && prInfo.HeadSHA != wr.HeadSHA {
+			h.logger.Debug("dropping stale workflow_run webhook", "repo", repo.GitHub, "issue", key, "pr", prNum, "workflow_sha", wr.HeadSHA, "pr_sha", prInfo.HeadSHA)
 			return
 		}
 	}
@@ -594,7 +610,7 @@ func (h *WebhookHandler) handleWorkflowRun(repo config.RepoConfig, p *ghPayload)
 	if wr.HeadSHA != "" {
 		body += fmt.Sprintf("\nCommit: %s", wr.HeadSHA)
 	}
-	h.sink.EnqueueDebouncedWake(key, coordinator.WakeEvent{
+	h.enqueueWake(key, coordinator.WakeEvent{
 		RepoGitHub: repo.GitHub,
 		Source:     "GitHub CI failure",
 		Event:      fmt.Sprintf("workflow_run %s (%s)", wr.Name, wr.Conclusion),
@@ -608,6 +624,7 @@ func (h *WebhookHandler) handlePush(repo config.RepoConfig, p *ghPayload) {
 		return
 	}
 	if h.client == nil {
+		h.logger.Warn("github client unavailable for push conflict check", "repo", repo.GitHub)
 		return
 	}
 	if len(h.sink.ActiveIssueKeysForRepo(repo.GitHub, config.MergePolicyPR)) == 0 {
@@ -643,7 +660,7 @@ func (h *WebhookHandler) handlePush(repo config.RepoConfig, p *ghPayload) {
 		if commitSummary != "" {
 			body += "\n\nRecent commits on " + repo.DefaultBranch + ":\n" + commitSummary
 		}
-		h.sink.EnqueueDebouncedWake(key, coordinator.WakeEvent{
+		h.enqueueWake(key, coordinator.WakeEvent{
 			RepoGitHub: repo.GitHub,
 			Source:     "GitHub merge conflict",
 			Event:      fmt.Sprintf("push to %s left PR #%d conflicting", repo.DefaultBranch, pr.Number),

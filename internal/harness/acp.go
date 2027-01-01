@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os/exec"
 	"strings"
 	"sync"
@@ -48,6 +49,7 @@ func (a *ACP) Start(ctx context.Context, req RunRequest, emit func(NormalizedEve
 
 	h := &acpHandle{
 		name:           a.Name(),
+		logger:         reqLogger(req.Logger),
 		emit:           emit,
 		steerAckWindow: defaultACPSteerAckWindow,
 		pending:        make(map[int64]chan acpRPCResponse),
@@ -91,6 +93,7 @@ type acpWireMessage struct {
 
 type acpHandle struct {
 	name           string
+	logger         *slog.Logger
 	proc           *stdioProc
 	emit           func(NormalizedEvent)
 	reqSeq         atomic.Int64
@@ -418,6 +421,8 @@ func (h *acpHandle) Stop(_ context.Context) error {
 				return nil
 			case <-timer.C:
 			}
+		} else {
+			h.logger.Debug("harness graceful stop RPC failed; falling back to signal", "err", err)
 		}
 	}
 
@@ -469,6 +474,7 @@ func (h *acpHandle) Wait() (RunResult, error) {
 func (h *acpHandle) handleLine(line []byte) {
 	var msg acpWireMessage
 	if err := json.Unmarshal(line, &msg); err != nil {
+		h.logger.Debug("ignoring non-JSON harness stdout line", "line_len", len(line), "err", err)
 		return
 	}
 
@@ -623,24 +629,29 @@ func (h *acpHandle) replyServerRequest(rawID json.RawMessage, method string, par
 				"outcome": "cancelled",
 			}
 		}
-		_ = h.sendJSON(map[string]any{
+		if err := h.sendJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      rawID,
 			"result": map[string]any{
 				"outcome": outcome,
 			},
-		})
+		}); err != nil {
+			h.logger.Warn("failed to reply to harness server request", "method", method, "err", err)
+		}
 		return
 	}
 
-	_ = h.sendJSON(map[string]any{
+	h.logger.Warn("unsupported harness server request", "method", method)
+	if err := h.sendJSON(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      rawID,
 		"error": map[string]any{
 			"code":    -32601,
 			"message": "unsupported server request: " + method,
 		},
-	})
+	}); err != nil {
+		h.logger.Warn("failed to reply to harness server request", "method", method, "err", err)
+	}
 }
 
 func selectACPPermissionOption(options []struct {

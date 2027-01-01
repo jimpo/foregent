@@ -637,3 +637,26 @@ func TestClientRefreshesOn401(t *testing.T) {
 		t.Fatalf("unexpected call counts: tokens=%d pr=%d gql=%d", tokenSeq, prCalls, gqlCalls)
 	}
 }
+
+func TestWebhookHandler_PushWithNilClientDoesNotPanic(t *testing.T) {
+	cfg := &config.Config{
+		Repos: map[string]config.RepoConfig{
+			"foregent": {
+				Name:          "foregent",
+				GitHub:        "jimpo/foregent",
+				DefaultBranch: "main",
+				MergePolicy:   config.MergePolicyPR,
+			},
+		},
+	}
+	sink := newRecordingSink()
+	sink.tracked["jimpo/foregent"] = []string{"JIM-356"}
+	h := NewWebhookHandler(cfg, "sec", "foregent[bot]", nil, sink, nil)
+
+	payload := []byte(`{"ref":"refs/heads/main","repository":{"full_name":"jimpo/foregent"},"sender":{"login":"jimpo","type":"User"}}`)
+	// Call process directly so any panic fails the test synchronously.
+	h.process("push", payload)
+	if sink.count("JIM-356") != 0 {
+		t.Fatalf("expected 0 wakes with nil client, got %d", sink.count("JIM-356"))
+	}
+}

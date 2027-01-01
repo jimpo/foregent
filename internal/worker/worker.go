@@ -69,6 +69,7 @@ type activeTurn struct {
 	turnID          string
 	linearSessionID string
 	issueKey        string
+	startedAt       time.Time
 	cancelSetup     context.CancelFunc
 
 	mu      sync.Mutex
@@ -88,6 +89,7 @@ type connWriter struct {
 	ws     *websocket.Conn
 	sendCh chan []byte
 	cancel context.CancelFunc
+	logger *slog.Logger
 	closed atomic.Bool
 }
 
@@ -100,6 +102,9 @@ func (cw *connWriter) enqueue(data []byte) {
 	select {
 	case cw.sendCh <- data:
 	default:
+		if cw.logger != nil {
+			cw.logger.Warn("coordinator send queue full; resetting connection")
+		}
 		cw.closed.Store(true)
 		if cw.cancel != nil {
 			cw.cancel()
@@ -130,20 +135,14 @@ func New(opts Options) (*Worker, error) {
 	if opts.Summary.Interval < 0 {
 		return nil, fmt.Errorf("summary interval must not be negative: %v", opts.Summary.Interval)
 	}
-	if opts.Summary.Interval == 0 {
-		opts.Summary.Interval = DefaultSummaryInterval
+	if opts.Summary.CLI != "" {
+		switch opts.Summary.CLI {
+		case "claude", "none":
+		default:
+			return nil, fmt.Errorf("unsupported summary CLI %q (want %q or %q)", opts.Summary.CLI, "claude", "none")
+		}
 	}
-	if opts.Summary.CLI == "" {
-		opts.Summary.CLI = DefaultSummaryCLI
-	}
-	switch opts.Summary.CLI {
-	case "claude", "none":
-	default:
-		return nil, fmt.Errorf("unsupported summary CLI %q (want %q or %q)", opts.Summary.CLI, "claude", "none")
-	}
-	if opts.Summary.CLI == "claude" && opts.Summary.Model == "" {
-		opts.Summary.Model = DefaultSummaryModel
-	}
+	opts.Summary = opts.Summary.Effective()
 	gm := opts.Git
 	if gm == nil {
 		gm = NewGitManager(opts.WorkRoot)
@@ -152,6 +151,9 @@ func New(opts Options) (*Worker, error) {
 	store, unackedDone, err := LoadSessionStore(filepath.Join(opts.WorkRoot, "sessions.json"))
 	if err != nil {
 		return nil, err
+	}
+	if len(unackedDone) > 0 {
+		opts.Logger.Info("restored unacked turn_done frames on startup", "worker", opts.WorkerID, "count", len(unackedDone))
 	}
 	harnesses := opts.Harnesses
 	if harnesses == nil {
@@ -229,6 +231,7 @@ func (w *Worker) runOnce(ctx context.Context) error {
 		ws:     ws,
 		sendCh: make(chan []byte, 256),
 		cancel: cancelConn,
+		logger: w.logger,
 	}
 
 	// Atomically snapshot unacked frames AND attach w.conn under one lock so no
@@ -254,6 +257,7 @@ func (w *Worker) runOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("write register: %w", err)
 	}
+	w.logger.Info("connected to coordinator", "worker", w.opts.WorkerID, "coordinator", w.opts.CoordinatorURL)
 
 	writeErrCh := make(chan error, 1)
 	go func() {
@@ -337,27 +341,37 @@ func (w *Worker) handleFrame(ctx context.Context, raw []byte) {
 	switch env.Type {
 	case protocol.TypeAck:
 		var f protocol.AckFrame
-		if err := json.Unmarshal(raw, &f); err == nil {
+		if err := json.Unmarshal(raw, &f); err != nil {
+			w.logger.Warn("failed to decode coordinator frame", "type", env.Type, "err", err)
+		} else {
 			w.handleAck(f)
 		}
 	case protocol.TypeStartTurn:
 		var f protocol.StartTurnFrame
-		if err := json.Unmarshal(raw, &f); err == nil {
+		if err := json.Unmarshal(raw, &f); err != nil {
+			w.logger.Warn("failed to decode coordinator frame", "type", env.Type, "err", err)
+		} else {
 			w.handleStartTurn(ctx, f)
 		}
 	case protocol.TypeSteerTurn:
 		var f protocol.SteerTurnFrame
-		if err := json.Unmarshal(raw, &f); err == nil {
+		if err := json.Unmarshal(raw, &f); err != nil {
+			w.logger.Warn("failed to decode coordinator frame", "type", env.Type, "err", err)
+		} else {
 			go w.handleSteerTurn(ctx, f)
 		}
 	case protocol.TypeStopTurn:
 		var f protocol.StopTurnFrame
-		if err := json.Unmarshal(raw, &f); err == nil {
+		if err := json.Unmarshal(raw, &f); err != nil {
+			w.logger.Warn("failed to decode coordinator frame", "type", env.Type, "err", err)
+		} else {
 			go w.handleStopTurn(ctx, f)
 		}
 	case protocol.TypeCleanupIssue:
 		var f protocol.CleanupIssueFrame
-		if err := json.Unmarshal(raw, &f); err == nil {
+		if err := json.Unmarshal(raw, &f); err != nil {
+			w.logger.Warn("failed to decode coordinator frame", "type", env.Type, "err", err)
+		} else {
 			// Reserve cleanup synchronously under w.mu before launching the goroutine so
 			// a subsequent start_turn frame waits until cleanup completes.
 			w.startCleanupIssue(ctx, f)
@@ -395,7 +409,9 @@ func (w *Worker) handleAck(f protocol.AckFrame) {
 	w.mu.Unlock()
 
 	if removedDone {
-		_ = w.sessions.AckTurnDone(f.TurnID, f.Seq)
+		if err := w.sessions.AckTurnDone(f.TurnID, f.Seq); err != nil {
+			w.logger.Warn("failed to persist turn_done ack", "turn_id", f.TurnID, "seq", f.Seq, "err", err)
+		}
 	}
 }
 
@@ -403,7 +419,7 @@ func (w *Worker) handleStartTurn(ctx context.Context, f protocol.StartTurnFrame)
 	w.mu.Lock()
 	if _, dup := w.seenTurns[f.TurnID]; dup {
 		w.mu.Unlock()
-		w.logger.Info("ignoring duplicate start_turn", "turn_id", f.TurnID)
+		w.logger.Info("ignoring duplicate start_turn", "issue", f.IssueKey, "turn_id", f.TurnID, "session", f.LinearSessionID)
 		return
 	}
 	w.recordSeenTurnLocked(f.TurnID)
@@ -413,6 +429,7 @@ func (w *Worker) handleStartTurn(ctx context.Context, f protocol.StartTurnFrame)
 		turnID:          f.TurnID,
 		linearSessionID: f.LinearSessionID,
 		issueKey:        f.IssueKey,
+		startedAt:       time.Now(),
 		cancelSetup:     cancelSetup,
 	}
 	w.activeTurns[f.TurnID] = at
@@ -474,6 +491,15 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		sess.HarnessSessionID = f.ResumeSessionID
 	}
 
+	turnLogger := w.logger.With("issue", f.IssueKey, "turn_id", f.TurnID, "session", f.LinearSessionID)
+	resumed := f.ResumeSessionID != "" || sess.HarnessSessionID != ""
+	turnLogger.Info("turn started",
+		"harness", f.Harness,
+		"model", f.Model,
+		"repo", f.RepoSpec.GitHub,
+		"resumed", resumed,
+	)
+
 	// Wait for any in-flight cleanup_issue on the same Issue to complete BEFORE
 	// touching sessions.json or the Worktree.
 	for {
@@ -483,6 +509,7 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		if ch == nil {
 			break
 		}
+		turnLogger.Debug("waiting for issue cleanup before starting turn")
 		select {
 		case <-ch:
 		case <-turnCtx.Done():
@@ -520,7 +547,9 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		return
 	}
 	if freshSetup {
-		_ = w.sessions.MarkWorktreeSetupOK(f.RepoSpec.GitHub, f.IssueKey, true)
+		if err := w.sessions.MarkWorktreeSetupOK(f.RepoSpec.GitHub, f.IssueKey, true); err != nil {
+			turnLogger.Warn("failed to persist worktree setup state", "repo", f.RepoSpec.GitHub, "err", err)
+		}
 	}
 
 	if at.isStopped() || turnCtx.Err() != nil {
@@ -529,7 +558,9 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 	}
 
 	rawLogPath := filepath.Join(w.opts.WorkRoot, "logs", f.IssueKey, f.TurnID+".jsonl")
-	_ = os.MkdirAll(filepath.Dir(rawLogPath), 0o755)
+	if err := os.MkdirAll(filepath.Dir(rawLogPath), 0o755); err != nil {
+		turnLogger.Warn("failed to create harness log directory", "path", rawLogPath, "err", err)
+	}
 
 	makeEvent := func(kind, toolName, toolCallID, param, body string) protocol.TurnEventFrame {
 		return protocol.TurnEventFrame{
@@ -556,7 +587,7 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		}
 	}
 
-	sum := newTurnSummarizer(turnCtx, w.opts.Summary, w.logger, func(body string) {
+	sum := newTurnSummarizer(turnCtx, w.opts.Summary, turnLogger, func(body string) {
 		w.sendTurnEvent(makeEventEphemeralThought(body))
 	})
 	defer sum.Stop()
@@ -641,6 +672,7 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 		ResumeSessionID: resumeID,
 		Env:             harnessEnv,
 		RawLogPath:      rawLogPath,
+		Logger:          turnLogger.With("harness", f.Harness),
 	}, emit)
 	if err != nil {
 		if at.isStopped() || errors.Is(err, context.Canceled) || turnCtx.Err() != nil {
@@ -658,7 +690,10 @@ func (w *Worker) executeTurn(turnCtx context.Context, at *activeTurn, f protocol
 	alreadyStopped := at.stopped
 	at.mu.Unlock()
 	if alreadyStopped {
-		_ = handle.Stop(context.Background())
+		turnLogger.Debug("turn was stopped during startup; stopping harness handle")
+		if err := handle.Stop(context.Background()); err != nil {
+			turnLogger.Warn("failed to stop harness handle after startup stop", "err", err)
+		}
 	}
 
 	res, waitErr := handle.Wait()
@@ -704,7 +739,21 @@ func (w *Worker) finishTurn(at *activeTurn, sess protocol.SessionInfo, status, f
 		Error:            errMsg,
 	}
 	// Atomically clear ActiveTurnID and persist TurnDone in sessions.json BEFORE sending.
-	_ = w.sessions.CompleteTurn(sess, done)
+	if err := w.sessions.CompleteTurn(sess, done); err != nil {
+		w.logger.Warn("failed to persist turn completion", "issue", at.issueKey, "turn_id", at.turnID, "session", at.linearSessionID, "err", err)
+	}
+	logArgs := []any{
+		"issue", at.issueKey,
+		"turn_id", at.turnID,
+		"session", at.linearSessionID,
+		"harness", sess.Harness,
+		"status", status,
+		"duration", time.Since(at.startedAt).Round(time.Millisecond),
+	}
+	if errMsg != "" {
+		logArgs = append(logArgs, "err", harness.Truncate(errMsg, 200))
+	}
+	w.logger.Info("turn completed", logArgs...)
 	w.sendTurnDone(done)
 }
 
@@ -714,17 +763,32 @@ func (w *Worker) handleSteerTurn(ctx context.Context, f protocol.SteerTurnFrame)
 	w.mu.Unlock()
 
 	accepted := false
+	var issueKey string
+	var steerErr error
 	if at != nil {
+		issueKey = at.issueKey
 		at.mu.Lock()
 		h := at.handle
 		stopped := at.stopped
 		at.mu.Unlock()
 		if h != nil && !stopped {
-			if err := h.Steer(ctx, f.Message); err == nil {
+			if steerErr = h.Steer(ctx, f.Message); steerErr == nil {
 				accepted = true
 			}
 		}
 	}
+
+	debugArgs := []any{
+		"issue", issueKey,
+		"turn_id", f.TurnID,
+		"session", f.LinearSessionID,
+		"steer_id", f.SteerID,
+		"accepted", accepted,
+	}
+	if steerErr != nil {
+		debugArgs = append(debugArgs, "err", steerErr)
+	}
+	w.logger.Debug("handled steer_turn", debugArgs...)
 
 	res := protocol.SteerResultFrame{
 		Type:            protocol.TypeSteerResult,
@@ -733,12 +797,15 @@ func (w *Worker) handleSteerTurn(ctx context.Context, f protocol.SteerTurnFrame)
 		SteerID:         f.SteerID,
 		Accepted:        accepted,
 	}
-	if data, err := protocol.MarshalFrame(res); err == nil {
-		w.mu.Lock()
-		cw := w.conn
-		w.mu.Unlock()
-		cw.enqueue(data)
+	data, err := protocol.MarshalFrame(res)
+	if err != nil {
+		w.logger.Warn("failed to marshal steer_result frame", "issue", issueKey, "turn_id", f.TurnID, "session", f.LinearSessionID, "steer_id", f.SteerID, "err", err)
+		return
 	}
+	w.mu.Lock()
+	cw := w.conn
+	w.mu.Unlock()
+	cw.enqueue(data)
 }
 
 func (w *Worker) handleStopTurn(ctx context.Context, f protocol.StopTurnFrame) {
@@ -746,8 +813,11 @@ func (w *Worker) handleStopTurn(ctx context.Context, f protocol.StopTurnFrame) {
 	at := w.activeTurns[f.TurnID]
 	w.mu.Unlock()
 	if at == nil {
+		w.logger.Debug("ignoring stop_turn for unknown or finished turn", "turn_id", f.TurnID, "session", f.LinearSessionID)
 		return
 	}
+
+	w.logger.Info("stopping active turn", "issue", at.issueKey, "turn_id", f.TurnID, "session", f.LinearSessionID)
 
 	at.mu.Lock()
 	at.stopped = true
@@ -756,7 +826,9 @@ func (w *Worker) handleStopTurn(ctx context.Context, f protocol.StopTurnFrame) {
 
 	at.cancelSetup()
 	if h != nil {
-		_ = h.Stop(ctx)
+		if err := h.Stop(ctx); err != nil {
+			w.logger.Warn("failed to stop harness handle", "issue", at.issueKey, "turn_id", f.TurnID, "session", f.LinearSessionID, "err", err)
+		}
 	}
 }
 
@@ -765,11 +837,12 @@ func (w *Worker) startCleanupIssue(ctx context.Context, f protocol.CleanupIssueF
 	if w.activeByIssue[f.IssueKey] > 0 {
 		active := w.activeByIssue[f.IssueKey]
 		w.mu.Unlock()
-		w.logger.Warn("refusing cleanup_issue while turn is active", "issue", f.IssueKey, "active_turns", active)
+		w.logger.Warn("refusing cleanup_issue while turn is active", "issue", f.IssueKey, "repo", f.RepoGitHub, "active_turns", active)
 		return
 	}
 	if _, alreadyCleaning := w.cleaningIssue[f.IssueKey]; alreadyCleaning {
 		w.mu.Unlock()
+		w.logger.Debug("cleanup_issue already in progress", "issue", f.IssueKey, "repo", f.RepoGitHub)
 		return
 	}
 	done := make(chan struct{})
@@ -783,11 +856,17 @@ func (w *Worker) startCleanupIssue(ctx context.Context, f protocol.CleanupIssueF
 			close(done)
 			w.mu.Unlock()
 		}()
+		cleanupOK := true
 		if err := w.git.CleanupWorktree(ctx, f.RepoGitHub, f.IssueKey, f.TeardownCmd); err != nil {
-			w.logger.Warn("cleanup worktree failed", "issue", f.IssueKey, "err", err)
+			cleanupOK = false
+			w.logger.Warn("cleanup worktree failed", "issue", f.IssueKey, "repo", f.RepoGitHub, "err", err)
 		}
 		if err := w.sessions.DeleteByIssue(f.RepoGitHub, f.IssueKey); err != nil {
-			w.logger.Warn("delete session metadata failed", "issue", f.IssueKey, "err", err)
+			cleanupOK = false
+			w.logger.Warn("delete session metadata failed", "issue", f.IssueKey, "repo", f.RepoGitHub, "err", err)
+		}
+		if cleanupOK {
+			w.logger.Info("cleaned up issue worktree", "issue", f.IssueKey, "repo", f.RepoGitHub)
 		}
 	}()
 }
@@ -795,6 +874,7 @@ func (w *Worker) startCleanupIssue(ctx context.Context, f protocol.CleanupIssueF
 func (w *Worker) sendTurnEvent(ev protocol.TurnEventFrame) {
 	data, err := protocol.MarshalFrame(ev)
 	if err != nil {
+		w.logger.Warn("failed to marshal turn_event frame", "turn_id", ev.TurnID, "session", ev.LinearSessionID, "seq", ev.Seq, "err", err)
 		return
 	}
 	sz := eventSize(ev)
@@ -814,12 +894,29 @@ func (w *Worker) dropLowPriorityUnackedLocked() {
 		if ev.Kind == protocol.EventThought || ev.Kind == protocol.EventActionStart {
 			w.unackedBytes -= eventSize(ev)
 			w.unackedEvents = append(w.unackedEvents[:i], w.unackedEvents[i+1:]...)
+			w.logger.Debug("dropping unacked turn event due to buffer limit",
+				"turn_id", ev.TurnID,
+				"session", ev.LinearSessionID,
+				"seq", ev.Seq,
+				"kind", ev.Kind,
+				"unacked_count", len(w.unackedEvents),
+				"unacked_bytes", w.unackedBytes,
+			)
 			return
 		}
 	}
 	if len(w.unackedEvents) > 0 {
-		w.unackedBytes -= eventSize(w.unackedEvents[0])
+		dropped := w.unackedEvents[0]
+		w.unackedBytes -= eventSize(dropped)
 		w.unackedEvents = w.unackedEvents[1:]
+		w.logger.Debug("dropping unacked turn event due to buffer limit",
+			"turn_id", dropped.TurnID,
+			"session", dropped.LinearSessionID,
+			"seq", dropped.Seq,
+			"kind", dropped.Kind,
+			"unacked_count", len(w.unackedEvents),
+			"unacked_bytes", w.unackedBytes,
+		)
 	}
 }
 
@@ -830,6 +927,7 @@ func eventSize(ev protocol.TurnEventFrame) int {
 func (w *Worker) sendTurnDone(done protocol.TurnDoneFrame) {
 	data, err := protocol.MarshalFrame(done)
 	if err != nil {
+		w.logger.Warn("failed to marshal turn_done frame", "turn_id", done.TurnID, "session", done.LinearSessionID, "seq", done.Seq, "err", err)
 		return
 	}
 	w.mu.Lock()

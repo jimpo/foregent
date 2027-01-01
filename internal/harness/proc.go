@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
@@ -137,6 +138,13 @@ func rawJSONSummary(raw json.RawMessage) string {
 	return trimmed
 }
 
+func reqLogger(l *slog.Logger) *slog.Logger {
+	if l != nil {
+		return l
+	}
+	return slog.New(slog.DiscardHandler)
+}
+
 // stdioProc encapsulates the shared subprocess I/O lifecycle across all four
 // Harness adapters: process-group start, io.Pipe stdout/stderr (so cmd.Wait runs
 // before pipe drain and WaitDelay bounds orphaned grandchildren), non-blocking
@@ -147,6 +155,7 @@ type stdioProc struct {
 	stdin     io.WriteCloser
 	stdinCh   chan []byte
 	logFile   *os.File
+	logger    *slog.Logger
 	exitGrace time.Duration
 
 	mu          sync.Mutex
@@ -188,9 +197,15 @@ func newStdioProc(binary string, args []string, req RunRequest) (*stdioProc, err
 		return nil, fmt.Errorf("start %s: %w", binary, err)
 	}
 
+	logger := reqLogger(req.Logger)
+
 	var logFile *os.File
 	if req.RawLogPath != "" {
-		logFile, _ = os.OpenFile(req.RawLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		var openErr error
+		logFile, openErr = os.OpenFile(req.RawLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if openErr != nil {
+			logger.Warn("failed to open harness raw log file", "path", req.RawLogPath, "err", openErr)
+		}
 	}
 
 	return &stdioProc{
@@ -198,6 +213,7 @@ func newStdioProc(binary string, args []string, req RunRequest) (*stdioProc, err
 		stdin:     stdin,
 		stdinCh:   make(chan []byte, 64),
 		logFile:   logFile,
+		logger:    logger,
 		exitGrace: defaultExitGrace,
 		stdoutR:   stdoutR,
 		stdoutW:   stdoutW,
@@ -214,6 +230,9 @@ func (p *stdioProc) start(onLine func([]byte), onExit func()) {
 		defer p.stdin.Close()
 		for line := range p.stdinCh {
 			if _, err := p.stdin.Write(line); err != nil {
+				if !p.isStdinClosed() {
+					p.logger.Debug("harness stdin write failed", "err", err)
+				}
 				return
 			}
 		}
@@ -328,6 +347,7 @@ func (p *stdioProc) scheduleExitGrace() {
 		grace = defaultExitGrace
 	}
 	p.exitTimer = time.AfterFunc(grace, func() {
+		p.logger.Warn("harness process did not exit within grace period; sending SIGKILL", "grace", grace)
 		p.mu.Lock()
 		p.graceKilled = true
 		p.mu.Unlock()

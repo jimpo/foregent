@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,7 @@ func (c *Codex) Start(ctx context.Context, req RunRequest, emit func(NormalizedE
 	}
 
 	h := &codexHandle{
+		logger:   reqLogger(req.Logger),
 		emit:     emit,
 		pending:  make(map[int64]chan codexRPCResponse),
 		turnDone: make(chan struct{}),
@@ -56,6 +58,7 @@ type codexRPCResponse struct {
 }
 
 type codexHandle struct {
+	logger *slog.Logger
 	proc   *stdioProc
 	emit   func(NormalizedEvent)
 	reqSeq atomic.Int64
@@ -249,10 +252,12 @@ func (h *codexHandle) Stop(ctx context.Context) error {
 
 	if threadID != "" && turnID != "" {
 		intCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_, _ = h.call(intCtx, "turn/interrupt", map[string]any{
+		if _, err := h.call(intCtx, "turn/interrupt", map[string]any{
 			"threadId": threadID,
 			"turnId":   turnID,
-		})
+		}); err != nil {
+			h.logger.Debug("harness graceful stop RPC failed; falling back to signal", "err", err)
+		}
 		cancel()
 	}
 
@@ -311,6 +316,7 @@ type codexWireMessage struct {
 func (h *codexHandle) handleLine(line []byte) {
 	var msg codexWireMessage
 	if err := json.Unmarshal(line, &msg); err != nil {
+		h.logger.Debug("ignoring non-JSON harness stdout line", "line_len", len(line), "err", err)
 		return
 	}
 
@@ -361,22 +367,27 @@ func (h *codexHandle) replyServerRequest(rawID json.RawMessage, method string) {
 	default:
 		// Reply with JSON-RPC Method Not Found so unsupported server requests never hang
 		// or receive schema-invalid empty objects.
-		_ = h.sendJSON(map[string]any{
+		h.logger.Warn("unsupported harness server request", "method", method)
+		if err := h.sendJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      id,
 			"error": map[string]any{
 				"code":    -32601,
 				"message": "unsupported server request: " + method,
 			},
-		})
+		}); err != nil {
+			h.logger.Warn("failed to reply to harness server request", "method", method, "err", err)
+		}
 		return
 	}
 
-	_ = h.sendJSON(map[string]any{
+	if err := h.sendJSON(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
 		"result":  result,
-	})
+	}); err != nil {
+		h.logger.Warn("failed to reply to harness server request", "method", method, "err", err)
+	}
 }
 
 func (h *codexHandle) handleNotification(method string, params json.RawMessage) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,7 @@ func (p *Pi) Start(ctx context.Context, req RunRequest, emit func(NormalizedEven
 	}
 
 	h := &piHandle{
+		logger:     reqLogger(req.Logger),
 		emit:       emit,
 		sessionID:  req.ResumeSessionID,
 		pending:    make(map[string]chan piCommandResponse),
@@ -71,6 +73,7 @@ type piCommandResponse struct {
 }
 
 type piHandle struct {
+	logger *slog.Logger
 	proc   *stdioProc
 	emit   func(NormalizedEvent)
 	reqSeq atomic.Int64
@@ -215,7 +218,9 @@ func (h *piHandle) Stop(ctx context.Context) error {
 	h.mu.Unlock()
 
 	abortCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	_, _ = h.command(abortCtx, "abort", nil)
+	if _, err := h.command(abortCtx, "abort", nil); err != nil {
+		h.logger.Debug("harness graceful stop RPC failed; falling back to signal", "err", err)
+	}
 	cancel()
 
 	h.proc.stop()
@@ -284,6 +289,7 @@ type piEvent struct {
 func (h *piHandle) handleLine(line []byte) {
 	var ev piEvent
 	if err := json.Unmarshal(line, &ev); err != nil {
+		h.logger.Debug("ignoring non-JSON harness stdout line", "line_len", len(line), "err", err)
 		return
 	}
 

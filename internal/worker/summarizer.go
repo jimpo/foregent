@@ -41,6 +41,23 @@ type SummaryConfig struct {
 	Run func(ctx context.Context, prompt string) (string, error)
 }
 
+// Effective returns a normalized copy of SummaryConfig with defaults applied.
+func (c SummaryConfig) Effective() SummaryConfig {
+	eff := c
+	if eff.Interval <= 0 {
+		eff.Interval = DefaultSummaryInterval
+	}
+	if eff.CLI == "" {
+		eff.CLI = DefaultSummaryCLI
+	}
+	if eff.CLI == "none" {
+		eff.Model = ""
+	} else if eff.CLI == "claude" && eff.Model == "" {
+		eff.Model = DefaultSummaryModel
+	}
+	return eff
+}
+
 type turnSummarizer struct {
 	interval time.Duration
 	cli      string
@@ -63,23 +80,14 @@ type turnSummarizer struct {
 
 	prevStatus      string
 	warnedCLIFailed bool
+	warnedCLIEmpty  bool
 }
 
 func newTurnSummarizer(turnCtx context.Context, cfg SummaryConfig, logger *slog.Logger, onEmit func(body string)) *turnSummarizer {
-	interval := cfg.Interval
-	if interval <= 0 {
-		interval = DefaultSummaryInterval
-	}
-	cli := cfg.CLI
-	if cli == "" {
-		cli = DefaultSummaryCLI
-	}
-	model := cfg.Model
-	if cli == "claude" && model == "" {
-		model = DefaultSummaryModel
-	}
-	run := cfg.Run
+	eff := cfg.Effective()
+	run := eff.Run
 	if run == nil {
+		model := eff.Model
 		run = func(ctx context.Context, prompt string) (string, error) {
 			return harness.RunClaudeOnce(ctx, model, prompt)
 		}
@@ -89,9 +97,9 @@ func newTurnSummarizer(turnCtx context.Context, cfg SummaryConfig, logger *slog.
 	}
 	sumCtx, cancel := context.WithCancel(turnCtx)
 	return &turnSummarizer{
-		interval: interval,
-		cli:      cli,
-		model:    model,
+		interval: eff.Interval,
+		cli:      eff.CLI,
+		model:    eff.Model,
 		run:      run,
 		logger:   logger,
 		onEmit:   onEmit,
@@ -184,34 +192,58 @@ func (s *turnSummarizer) runTick() {
 	}
 	delta, dropped := s.drainPending()
 	if len(delta) == 0 && dropped == 0 {
+		s.logger.Debug("turn summarizer tick skipped: idle")
 		return
 	}
 
 	var summary string
+	var source string
 	if s.cli == "none" {
 		summary = sanitizeSummary(deterministicSummary(delta, dropped))
+		source = "fallback"
+		s.logger.Debug("turn summarizer used deterministic fallback", "reason", "cli_none", "events", len(delta), "dropped", dropped)
 	} else {
 		prompt := buildSummaryPrompt(s.prevStatus, delta, dropped)
 		callCtx, callCancel := context.WithTimeout(s.sumCtx, summaryTimeout)
+		start := time.Now()
 		out, err := s.run(callCtx, prompt)
 		callCancel()
+		duration := time.Since(start).Round(time.Millisecond)
 
 		// Never emit a fallback summary if the Turn completed or stopped during the call.
 		if s.sumCtx.Err() != nil {
+			s.logger.Debug("turn summarizer tick canceled during CLI call", "cli", s.cli, "model", s.model, "duration", duration)
 			return
 		}
 		if err != nil {
 			if !s.warnedCLIFailed {
 				s.warnedCLIFailed = true
-				s.logger.Warn("turn summarizer CLI failed; using deterministic fallback", "err", err)
+				s.logger.Warn("turn summarizer CLI failed; using deterministic fallback",
+					"reason", "cli_error", "cli", s.cli, "model", s.model, "duration", duration, "events", len(delta), "dropped", dropped, "err", err)
 			} else {
-				s.logger.Debug("turn summarizer CLI failed; using deterministic fallback", "err", err)
+				s.logger.Debug("turn summarizer CLI failed; using deterministic fallback",
+					"reason", "cli_error", "cli", s.cli, "model", s.model, "duration", duration, "events", len(delta), "dropped", dropped, "err", err)
 			}
+			summary = sanitizeSummary(deterministicSummary(delta, dropped))
+			source = "fallback"
 		} else {
 			summary = sanitizeSummary(out)
-		}
-		if summary == "" {
-			summary = sanitizeSummary(deterministicSummary(delta, dropped))
+			if summary == "" {
+				if !s.warnedCLIEmpty {
+					s.warnedCLIEmpty = true
+					s.logger.Warn("turn summarizer CLI returned empty output; using deterministic fallback",
+						"reason", "empty_output", "cli", s.cli, "model", s.model, "duration", duration, "events", len(delta), "dropped", dropped)
+				} else {
+					s.logger.Debug("turn summarizer CLI returned empty output; using deterministic fallback",
+						"reason", "empty_output", "cli", s.cli, "model", s.model, "duration", duration, "events", len(delta), "dropped", dropped)
+				}
+				summary = sanitizeSummary(deterministicSummary(delta, dropped))
+				source = "fallback"
+			} else {
+				source = "cli"
+				s.logger.Debug("turn summarizer CLI succeeded",
+					"cli", s.cli, "model", s.model, "duration", duration, "events", len(delta), "dropped", dropped, "summary_len", len(summary))
+			}
 		}
 	}
 
@@ -220,6 +252,7 @@ func (s *turnSummarizer) runTick() {
 	}
 	s.prevStatus = summary
 	if s.onEmit != nil {
+		s.logger.Debug("turn summarizer emitting summary", "source", source, "summary_len", len(summary), "summary", summary)
 		s.onEmit(summary)
 	}
 }

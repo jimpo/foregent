@@ -78,6 +78,13 @@ func NewClient(apiURL string, auth *AppAuth, httpClient *http.Client) *Client {
 	}
 }
 
+func (c *Client) log() *slog.Logger {
+	if c != nil && c.Logger != nil {
+		return c.Logger
+	}
+	return slog.New(slog.DiscardHandler)
+}
+
 func (c *Client) doWithAuth(ctx context.Context, owner string, maxBytes int64, buildReq func() (*http.Request, error)) (int, []byte, error) {
 	tok, err := c.auth.InstallationToken(ctx, owner)
 	if err != nil {
@@ -100,6 +107,7 @@ func (c *Client) doWithAuth(ctx context.Context, owner string, maxBytes int64, b
 			return resp.StatusCode, nil, readErr
 		}
 		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			c.log().Debug("github API returned 401; refreshing installation token", "owner", owner)
 			tok, err = c.auth.RefreshAfter401(ctx, owner, tok)
 			if err != nil {
 				return 0, nil, err
@@ -228,6 +236,7 @@ func (c *Client) ConflictingPRs(ctx context.Context, repoSlug, baseBranch string
 			case <-ctx.Done():
 				timer.Stop()
 				if conflicts := filterConflicting(latest); len(conflicts) > 0 {
+					c.log().Warn("github mergeability check canceled; returning last known conflicts", "repo", repoSlug, "conflicts", len(conflicts), "err", ctx.Err())
 					return conflicts, nil
 				}
 				return nil, ctx.Err()
@@ -238,6 +247,7 @@ func (c *Client) ConflictingPRs(ctx context.Context, repoSlug, baseBranch string
 		states, err := c.fetchMergeStates(ctx, repoSlug, owner, reqBody, resolveKey)
 		if err != nil {
 			if latest != nil {
+				c.log().Warn("github mergeability retry failed; returning last known state", "repo", repoSlug, "attempt", attempt+1, "err", err)
 				return filterConflicting(latest), nil
 			}
 			return nil, err
@@ -253,6 +263,9 @@ func (c *Client) ConflictingPRs(ctx context.Context, repoSlug, baseBranch string
 		}
 		if !anyUnknown {
 			break
+		}
+		if attempt+1 < tries {
+			c.log().Debug("retrying github mergeability query for UNKNOWN PRs", "repo", repoSlug, "attempt", attempt+1)
 		}
 	}
 
