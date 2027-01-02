@@ -9,6 +9,8 @@ Foregent is a minimal, code-configured, Linear-driven multi-agent coding system 
 
 ## Build
 
+If you use Nix (or don't have Go on `PATH`), enter the dev shell defined in [flake.nix](flake.nix) with `nix develop` (or prefix commands with `nix develop -c ...`):
+
 ```bash
 go build -o bin/foregent ./cmd/foregent
 ```
@@ -90,6 +92,8 @@ Install the repo's [prek](https://prek.j178.dev/) hooks ([prek.toml](prek.toml))
 ```bash
 prek install
 ```
+
+If `go` / `gofmt` are only available via the Nix dev shell, commit from inside `nix develop` or with `nix develop -c git commit ...`.
 
 ## Deployment
 
