@@ -68,6 +68,9 @@ func (r *recordingHarness) envsFor(key string) []map[string]string {
 
 func setupM3Env(t *testing.T) (*sim.Sim, *recordingHarness, string) {
 	t.Helper()
+	// Isolate from any inherited GIT_CONFIG_COUNT (e.g., Foregent Worker Turn shells)
+	// so the Worker under test writes per-turn GitHub auth at index 0.
+	t.Setenv("GIT_CONFIG_COUNT", "")
 	tmp := t.TempDir()
 	bare, err := sim.InitBareGitRepo(tmp, "foregent")
 	if err != nil {
@@ -236,6 +239,9 @@ func TestM3_E2E_GitHubIssueCommentLookupAndPushConflictRetry(t *testing.T) {
 	wantEmail := "123456+foregent[bot]@users.noreply.github.com"
 	if env100["GIT_AUTHOR_EMAIL"] != wantEmail || env100["GIT_COMMITTER_EMAIL"] != wantEmail {
 		t.Fatalf("unexpected git author/committer email: author=%q committer=%q", env100["GIT_AUTHOR_EMAIL"], env100["GIT_COMMITTER_EMAIL"])
+	}
+	if env100["GIT_CONFIG_COUNT"] != "1" {
+		t.Fatalf("GIT_CONFIG_COUNT = %q, want 1", env100["GIT_CONFIG_COUNT"])
 	}
 	if env100["GIT_CONFIG_KEY_0"] != "http.https://github.com/.extraHeader" {
 		t.Fatalf("GIT_CONFIG_KEY_0 = %q, want http.https://github.com/.extraHeader", env100["GIT_CONFIG_KEY_0"])
